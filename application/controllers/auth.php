@@ -143,9 +143,10 @@ class Auth extends CI_Controller {
                 $this->load->helper('activity_log');
                 $user = $this->ion_auth->user()->row();
                 log_login($user->id, $user->username);
-                // Dashboard as-of date is session-only; always start at today after login.
+                // As-of dates are session-only; always start at today after login.
                 $this->session->unset_userdata('dashboard_as_of');
                 $this->session->unset_userdata('dashboard_kpi_cache');
+                $this->session->unset_userdata('saving_account_as_of');
                 
                 //redirect them back to the home page
                 $this->session->set_flashdata('message', $this->ion_auth->messages());
@@ -194,9 +195,10 @@ class Auth extends CI_Controller {
             log_logout($user->id, $user->username);
         }
 
-        // Clear dashboard as-of before session destroy so next login uses today.
+        // Clear as-of session keys before session destroy so next login uses today.
         $this->session->unset_userdata('dashboard_as_of');
         $this->session->unset_userdata('dashboard_kpi_cache');
+        $this->session->unset_userdata('saving_account_as_of');
 
         //log the user out
         $logout = $this->ion_auth->logout();

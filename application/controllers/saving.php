@@ -115,7 +115,7 @@ class Saving extends CI_Controller {
             $status_filter = $_GET['status_filter'];
         }
 
-        $as_of_date = null;
+        // As-of is session-scoped: reuse last chosen date; default to today if never set.
         $as_of_input = '';
         if (isset($_POST['as_of']) && $_POST['as_of'] != '') {
             $as_of_input = trim($_POST['as_of']);
@@ -123,10 +123,10 @@ class Saving extends CI_Controller {
             $as_of_input = trim($_GET['as_of']);
         }
         if ($as_of_input !== '') {
-            $parsed = format_date($as_of_input);
-            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $parsed)) {
-                $as_of_date = $parsed;
-            }
+            $as_of_date = $this->_resolve_saving_as_of_date($as_of_input);
+            $this->session->set_userdata('saving_account_as_of', $as_of_date);
+        } else {
+            $as_of_date = $this->_resolve_saving_as_of_date($this->session->userdata('saving_account_as_of'));
         }
         
         $suffix_array = array();
@@ -147,16 +147,14 @@ class Saving extends CI_Controller {
             $suffix_array['status_filter'] = $status_filter;
         }
 
-        if (!empty($as_of_date)) {
-            $suffix_array['as_of'] = format_date($as_of_date, false);
-        }
+        $suffix_array['as_of'] = format_date($as_of_date, false);
         
         $this->data['jxy'] = $suffix_array;
         $this->data['account_type_filter'] = $account_type_filter;
         $this->data['gl_posted_filter'] = $gl_posted_filter;
         $this->data['status_filter'] = $status_filter;
         $this->data['as_of_date'] = $as_of_date;
-        $this->data['as_of_display'] = !empty($as_of_date) ? format_date($as_of_date, false) : '';
+        $this->data['as_of_display'] = format_date($as_of_date, false);
         if (count($suffix_array) > 0) {
             $query_string = http_build_query($suffix_array, '', '&');
             $config['suffix'] = '?' . $query_string;
@@ -263,12 +261,12 @@ class Saving extends CI_Controller {
             $status_filter = $_GET['status_filter'];
         }
 
-        $as_of_date = null;
+        // Same session-scoped as-of as the listing (default today).
         if (isset($_GET['as_of']) && $_GET['as_of'] != '') {
-            $parsed = format_date(trim($_GET['as_of']));
-            if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $parsed)) {
-                $as_of_date = $parsed;
-            }
+            $as_of_date = $this->_resolve_saving_as_of_date(trim($_GET['as_of']));
+            $this->session->set_userdata('saving_account_as_of', $as_of_date);
+        } else {
+            $as_of_date = $this->_resolve_saving_as_of_date($this->session->userdata('saving_account_as_of'));
         }
         
         // Get total count first to use as limit for export (get all records)
@@ -2717,6 +2715,33 @@ class Saving extends CI_Controller {
 
         $this->data['content'] = 'saving/interest_posting_history';
         $this->load->view('template', $this->data);
+    }
+
+    /**
+     * Normalize saving-account-list as-of date (YYYY-MM-DD or DD-MM-YYYY). Defaults to today.
+     */
+    private function _resolve_saving_as_of_date($raw) {
+        if ($raw === null || $raw === false) {
+            return date('Y-m-d');
+        }
+        $raw = trim((string) $raw);
+        if ($raw === '') {
+            return date('Y-m-d');
+        }
+        // Bootstrap datepicker posts DD-MM-YYYY; also accept YYYY-MM-DD.
+        if (preg_match('/^\d{1,2}-\d{1,2}-\d{4}$/', $raw)) {
+            $raw = format_date($raw, true);
+        }
+        if (preg_match('/^\d{4}-\d{2}-\d{2}$/', $raw)) {
+            $ts = strtotime($raw);
+            if ($ts !== false) {
+                $resolved = date('Y-m-d', $ts);
+                // Do not allow future as-of dates.
+                $today = date('Y-m-d');
+                return ($resolved > $today) ? $today : $resolved;
+            }
+        }
+        return date('Y-m-d');
     }
 
 }

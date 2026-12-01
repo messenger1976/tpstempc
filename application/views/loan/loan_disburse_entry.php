@@ -1074,14 +1074,22 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
                     }
                     addRow(leg.account, '', leg.amount.toFixed(2), leg.desc, 'sys');
                 });
-                // Gross then waive: recognise the waived amount, debit the contra.
-                if (o.waive_penalty > 0.009 && o.penalty_waived_account && o.penalty_account) {
-                    addRow(o.penalty_waived_account, o.waive_penalty.toFixed(2), '', 'Penalty waived ' + o.LID, 'sys');
-                    addRow(o.penalty_account, '', o.waive_penalty.toFixed(2), 'Penalty waived ' + o.LID + ' (income recognised)', 'sys');
+                // Assessed interest and penalty are already credited above. A waiver
+                // is only the contra debit; cash falls by the same amount. A second
+                // income credit would count the concession twice and unbalance the sheet.
+                if (o.waive_penalty > 0.009) {
+                    if (!o.penalty_waived_account) {
+                        offsetWarnings.push(offsetAccountMissingMsg.replace('%s', o.LID + ' (penalty waived)'));
+                    } else {
+                        addRow(o.penalty_waived_account, o.waive_penalty.toFixed(2), '', 'Penalty waived ' + o.LID, 'sys');
+                    }
                 }
-                if (o.waive_interest > 0.009 && o.interest_waived_account && o.interest_account) {
-                    addRow(o.interest_waived_account, o.waive_interest.toFixed(2), '', 'Interest waived ' + o.LID, 'sys');
-                    addRow(o.interest_account, '', o.waive_interest.toFixed(2), 'Interest waived ' + o.LID + ' (income recognised)', 'sys');
+                if (o.waive_interest > 0.009) {
+                    if (!o.interest_waived_account) {
+                        offsetWarnings.push(offsetAccountMissingMsg.replace('%s', o.LID + ' (interest waived)'));
+                    } else {
+                        addRow(o.interest_waived_account, o.waive_interest.toFixed(2), '', 'Interest waived ' + o.LID, 'sys');
+                    }
                 }
             });
 
@@ -1090,7 +1098,7 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
             } else if (isTopup && cashAccount) {
                 // The payoff is bigger than the new loan: the member pays the
                 // difference in cash, which is a debit rather than a credit.
-                addRow(cashAccount, Math.abs(net).toFixed(2), '', 'Cash from member (top-up)', 'sys');
+                addRow(cashAccount, Math.abs(net).toFixed(2), '', 'Cash from member', 'sys');
             } else if (offsets.length === 0 && deductions.length === 0) {
                 addRow(cashAccount, '', newLoanAmount.toFixed(2), 'Disbursement source', 'sys');
             }

@@ -940,6 +940,7 @@ class Loan_Model extends CI_Model {
             $columns = array(
                 'release_status' => "VARCHAR(20) NULL DEFAULT NULL",
                 'cash_disbursement_id' => "INT NULL DEFAULT NULL",
+                'cash_receipt_id' => "INT NULL DEFAULT NULL",
                 'payout_journal_entry_id' => "INT NULL DEFAULT NULL",
                 'offset_loan_ids' => "TEXT NULL DEFAULT NULL",
                 'offset_breakdown' => "TEXT NULL DEFAULT NULL",
@@ -2352,14 +2353,68 @@ class Loan_Model extends CI_Model {
             return array('success' => true);
         }
 
+        return $this->_finalize_linked_loan_release($release, $journal_entry_id, $entry_date, (int) $cash_disbursement_id);
+    }
+
+    /**
+     * Posted Official Receipt for a restructuring / top-up release.
+     * Same settlement as a cash disbursement. A receipt that is not linked
+     * to a draft release is ignored so ordinary receipts are unchanged.
+     */
+    function finalize_release_payout_by_cash_receipt($cash_receipt_id, $journal_entry_id = null, $entry_date = null) {
+        $pin = current_user()->PIN;
+        $this->ensure_release_workflow_columns();
+        if (!$this->db->query("SHOW COLUMNS FROM loan_contract_disburse LIKE 'cash_receipt_id'")->row()) {
+            return array('success' => false, 'message' => 'Loan release is missing the cash receipt link. Apply tools/install_loan_restructure.php on this database.');
+        }
+        $release = $this->db->where('PIN', $pin)
+            ->where('cash_receipt_id', (int) $cash_receipt_id)
+            ->where('release_status', 'draft')
+            ->get('loan_contract_disburse')
+            ->row();
+        if (!$release) {
+            return array('success' => true);
+        }
+        return $this->_finalize_linked_loan_release($release, $journal_entry_id, $entry_date, 0);
+    }
+
+    /**
+     * Mark a pending release as drafted against an Official Receipt.
+     * Refuses when the release is already linked to a receipt or a disbursement.
+     */
+    function link_pending_release_to_cash_receipt($LID, $cash_receipt_id) {
+        $pin = current_user()->PIN;
+        $this->ensure_release_workflow_columns();
+        $release = $this->get_pending_release($LID, $pin);
+        if (!$release || (isset($release->release_status) && $release->release_status !== 'pending')) {
+            return false;
+        }
+        if (!empty($release->cash_disbursement_id) || !empty($release->cash_receipt_id)) {
+            return false;
+        }
+        $this->db->where('LID', $LID)
+            ->where('PIN', $pin)
+            ->where('release_status', 'pending')
+            ->update('loan_contract_disburse', array(
+                'release_status' => 'draft',
+                'cash_receipt_id' => (int) $cash_receipt_id,
+            ));
+        return $this->db->affected_rows() > 0;
+    }
+
+    function _finalize_linked_loan_release($release, $journal_entry_id, $entry_date, $cash_disbursement_id) {
+        $pin = current_user()->PIN;
+        $this->load->model('setting_model');
+        $this->load->library('loanbase');
         $LID = $release->LID;
         $loaninfo = $this->loan_info($LID)->row();
         if (!$loaninfo || (string) $loaninfo->PIN !== (string) $pin) {
             return array('success' => false, 'message' => 'Linked loan release not found for payout finalization.');
         }
         $line_items = $this->get_disbursement_gl_items($LID, $pin);
-        if (empty($line_items)) {
+        if (empty($line_items) && (int) $cash_disbursement_id > 0) {
             // Fallback to the cash disbursement journal lines used for GL posting.
+            $this->load->model('cash_disbursement_model');
             $cd_items = $this->cash_disbursement_model->get_disburse_items((int) $cash_disbursement_id);
             foreach ($cd_items as $it) {
                 $debit = isset($it->debit) ? floatval($it->debit) : (isset($it->amount) ? floatval($it->amount) : 0);
@@ -2440,19 +2495,25 @@ class Loan_Model extends CI_Model {
                 $interest_method,
                 $interval
             );
-            if (!empty($schedule)) {
-                foreach ($schedule as $sk => $srow) {
-                    if (!isset($schedule[$sk]['status'])) {
-                        $schedule[$sk]['status'] = 0;
-                    }
-                    if (!isset($schedule[$sk]['sms_sent'])) {
-                        $schedule[$sk]['sms_sent'] = 0;
-                    }
-                }
-                $this->db->insert_batch('loan_contract_repayment_schedule', $schedule);
-            } else {
-                log_message('error', 'finalize_release_payout: could not build the repayment schedule for ' . $LID . '.');
+            if (empty($schedule)) {
+                return array('success' => false, 'message' => 'Could not build the repayment schedule for ' . $LID . '.');
             }
+            $overrun = $this->loanbase->schedule_overrun($schedule, $loaninfo->basic_amount);
+            if (empty($overrun['ok'])) {
+                return array(
+                    'success' => false,
+                    'message' => 'Repayment schedule does not amortise the new principal for ' . $LID . '.',
+                );
+            }
+            foreach ($schedule as $sk => $srow) {
+                if (!isset($schedule[$sk]['status'])) {
+                    $schedule[$sk]['status'] = 0;
+                }
+                if (!isset($schedule[$sk]['sms_sent'])) {
+                    $schedule[$sk]['sms_sent'] = 0;
+                }
+            }
+            $this->db->insert_batch('loan_contract_repayment_schedule', $schedule);
         } else {
             // A schedule generated earlier (Loan List -> Repayment Schedule) can pre-date the
             // payout and make a brand-new loan look overdue. Align it with the first due date.
@@ -2466,9 +2527,8 @@ class Loan_Model extends CI_Model {
         }
 
         $this->db->where('LID', $LID)->where('PIN', $pin)->update('loan_contract', array('disburse' => 1));
-        $this->db->where('LID', $LID)
+        $this->db->where('id', (int) $release->id)
             ->where('PIN', $pin)
-            ->where('cash_disbursement_id', (int) $cash_disbursement_id)
             ->where('release_status', 'draft')
             ->update('loan_contract_disburse', array(
                 'release_status' => 'paid',
@@ -2476,6 +2536,126 @@ class Loan_Model extends CI_Model {
                 'payout_completed_at' => date('Y-m-d H:i:s'),
             ));
         return array('success' => true);
+    }
+
+    /**
+     * Undo a posted restructuring Official Receipt.
+     * Refuses when the new loan already has a repayment. Reverses the offset
+     * settlement, drops the unused new schedule, and returns the release to pending.
+     * Does not reverse GL; the caller posts the reversing receipt journal.
+     *
+     * @return array{success:bool,message:string}
+     */
+    function void_restructure_for_cash_receipt($cash_receipt_id, $reason = '') {
+        $pin = current_user()->PIN;
+        $cash_receipt_id = (int) $cash_receipt_id;
+        $reason = trim((string) $reason);
+        if ($reason === '') {
+            $reason = 'Void loan restructuring receipt';
+        }
+        $this->ensure_release_workflow_columns();
+        if (!$this->db->query("SHOW COLUMNS FROM loan_contract_disburse LIKE 'cash_receipt_id'")->row()) {
+            return array('success' => true, 'message' => 'No restructuring link on this receipt.');
+        }
+        $release = $this->db->where('PIN', $pin)
+            ->where('cash_receipt_id', $cash_receipt_id)
+            ->order_by('id', 'DESC')
+            ->get('loan_contract_disburse')
+            ->row();
+        if (!$release) {
+            return array('success' => true, 'message' => 'Receipt is not linked to a loan release.');
+        }
+        $status = isset($release->release_status) ? (string) $release->release_status : '';
+        if ($status !== 'paid') {
+            $this->db->where('id', (int) $release->id)->where('PIN', $pin)->update('loan_contract_disburse', array(
+                'release_status' => 'pending',
+                'cash_receipt_id' => null,
+            ));
+            return array('success' => true, 'message' => 'Restructuring receipt was not finalized. The release is pending again.');
+        }
+
+        $new_lid = (string) $release->LID;
+        $has_voided = $this->db->query("SHOW COLUMNS FROM loan_contract_repayment LIKE 'is_voided'")->row();
+        $paid_sql = "SELECT COUNT(*) AS cnt FROM loan_contract_repayment WHERE LID = ? AND PIN = ?";
+        $paid_params = array($new_lid, $pin);
+        if ($has_voided) {
+            $paid_sql .= " AND (is_voided IS NULL OR is_voided = 0)";
+        }
+        $paid = $this->db->query($paid_sql, $paid_params)->row();
+        if ($paid && (int) $paid->cnt > 0) {
+            return array(
+                'success' => false,
+                'message' => 'The restructured loan already has a repayment. Void those repayments before voiding this receipt.',
+            );
+        }
+
+        $offset_ids = array();
+        if (!empty($release->offset_loan_ids)) {
+            $decoded = json_decode($release->offset_loan_ids, true);
+            if (is_array($decoded)) {
+                $offset_ids = $decoded;
+            }
+        }
+        $label = substr('OFFSET-' . $new_lid, 0, 20);
+        $internal_receipts = array();
+        if ($this->db->table_exists('loan_repayment_receipt')
+                && $this->db->query("SHOW COLUMNS FROM loan_repayment_receipt LIKE 'receipt_no'")->row()) {
+            $this->db->where('PIN', $pin);
+            $this->db->where('receipt_no', $label);
+            if ($this->db->query("SHOW COLUMNS FROM loan_repayment_receipt LIKE 'is_voided'")->row()) {
+                $this->db->where('(is_voided IS NULL OR is_voided = 0)', null, false);
+            }
+            foreach ($this->db->get('loan_repayment_receipt')->result() as $row) {
+                if (!empty($row->receipt)) {
+                    $internal_receipts[] = (string) $row->receipt;
+                }
+            }
+        }
+        if (!empty($offset_ids) && empty($internal_receipts)) {
+            return array(
+                'success' => false,
+                'message' => 'Could not find the offset settlement to reopen. The receipt was not voided.',
+            );
+        }
+
+        $has_offset_column = (bool) $this->db->query("SHOW COLUMNS FROM loan_contract LIKE 'offset_loans'")->row();
+        $this->db->trans_start();
+        foreach ($internal_receipts as $internal) {
+            $voided = $this->void_loan_repayment_receipt($internal, $reason, array(
+                'reverse_gl' => false,
+                'from_cash_receipt_void' => true,
+            ));
+            if (empty($voided['success'])) {
+                $this->db->trans_rollback();
+                return array(
+                    'success' => false,
+                    'message' => !empty($voided['message']) ? $voided['message'] : ('Failed to reopen offset loan for ' . $internal),
+                );
+            }
+        }
+        foreach ($offset_ids as $old_lid) {
+            $this->db->where('LID', $old_lid)->where('PIN', $pin)->where('status', 5)
+                ->update('loan_contract', array('status' => 4));
+        }
+
+        $this->db->where('LID', $new_lid)->where('PIN', $pin)->delete('loan_contract_repayment_schedule');
+        $reopen = array('disburse' => 0);
+        if ($has_offset_column) {
+            $reopen['offset_loans'] = null;
+        }
+        $this->db->where('LID', $new_lid)->where('PIN', $pin)->update('loan_contract', $reopen);
+        $this->reverse_release_waivers($new_lid, $reason);
+        $this->db->where('id', (int) $release->id)->where('PIN', $pin)->update('loan_contract_disburse', array(
+            'release_status' => 'pending',
+            'cash_receipt_id' => null,
+            'payout_journal_entry_id' => null,
+            'payout_completed_at' => null,
+        ));
+        $this->db->trans_complete();
+        if ($this->db->trans_status() === FALSE) {
+            return array('success' => false, 'message' => 'Failed to reopen the loans for this restructuring receipt.');
+        }
+        return array('success' => true, 'message' => 'Restructuring loans reopened. The release is pending again.');
     }
 
     /**

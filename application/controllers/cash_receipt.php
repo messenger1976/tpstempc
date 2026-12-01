@@ -283,6 +283,10 @@ class Cash_receipt extends CI_Controller {
             $this->session->set_flashdata('warning', lang('cash_receipt_cannot_edit_posted'));
             redirect(current_lang() . '/cash_receipt/cash_receipt_list', 'refresh');
         }
+        if (!empty($receipt->received_from_type) && $receipt->received_from_type === 'loan_restructure') {
+            $this->session->set_flashdata('warning', lang('loan_restructure_edit_locked'));
+            redirect(current_lang() . '/cash_receipt/cash_receipt_view/' . encode_id($id), 'refresh');
+        }
         
         // Form validation rules
         $this->form_validation->set_rules('receipt_date', lang('cash_receipt_date'), 'required');
@@ -1178,6 +1182,148 @@ class Cash_receipt extends CI_Controller {
         echo json_encode($status);
     }
 
+    /**
+     * Issue the Official Receipt for a saved restructuring release.
+     * Lines come from the release worksheet. Cash out releases are refused.
+     */
+    function loan_restructure($loanid) {
+        $this->load->model('loan_model');
+        $this->load->helper('loan_restructure');
+        $pin = current_user()->PIN;
+        $LID = decode_id($loanid);
+        $loan = $this->loan_model->loan_info($LID)->row();
+        if (!$loan || (string) $loan->PIN !== (string) $pin) {
+            $this->session->set_flashdata('warning', lang('loan_evaluation_error'));
+            redirect(current_lang() . '/loan/loan_viewlist', 'refresh');
+            return;
+        }
+        $release = $this->loan_model->get_pending_release($LID, $pin);
+        if (!$release) {
+            $this->session->set_flashdata('warning', lang('loan_restructure_no_release'));
+            redirect(current_lang() . '/loan/loan_disburse_entry/' . $loanid, 'refresh');
+            return;
+        }
+        if (!empty($release->cash_receipt_id)) {
+            $this->session->set_flashdata('message', lang('loan_restructure_already_issued'));
+            redirect(current_lang() . '/cash_receipt/cash_receipt_view/' . encode_id($release->cash_receipt_id), 'refresh');
+            return;
+        }
+        if (!empty($release->cash_disbursement_id) || (isset($release->release_status) && $release->release_status === 'draft')) {
+            $this->session->set_flashdata('warning', lang('loan_release_linked_to_cd'));
+            redirect(current_lang() . '/loan/loan_viewlist', 'refresh');
+            return;
+        }
+        $lines = $this->loan_model->get_disbursement_gl_items($LID, $pin);
+        if (restructure_document_from_lines($lines) !== 'cash_receipt') {
+            $this->session->set_flashdata('warning', lang('loan_restructure_use_disbursement'));
+            redirect(current_lang() . '/loan/loan_viewlist', 'refresh');
+            return;
+        }
+        if ($this->loan_model->release_has_pending_waiver($LID, $pin)) {
+            $this->session->set_flashdata('warning', lang('loan_waiver_pending_block'));
+            redirect(current_lang() . '/loan/loan_disburse_entry/' . $loanid, 'refresh');
+            return;
+        }
+        $offset_ids = array();
+        if (!empty($release->offset_loan_ids)) {
+            $decoded = json_decode($release->offset_loan_ids, true);
+            if (is_array($decoded)) {
+                $offset_ids = $decoded;
+            }
+        }
+        foreach ($offset_ids as $old_lid) {
+            $pending = $this->cash_receipt_model->get_unposted_loan_repayment_for_loan($old_lid);
+            if ($pending) {
+                $this->session->set_flashdata('warning', sprintf(lang('loan_repay_pending_cash_receipt'), $pending->receipt_no));
+                redirect(current_lang() . '/loan/loan_disburse_entry/' . $loanid, 'refresh');
+                return;
+            }
+        }
+
+        $member = $this->member_model->member_basic_info(null, $loan->PID, $loan->member_id)->row();
+        $received_from = $member
+            ? trim($member->firstname . ' ' . $member->middlename . ' ' . $member->lastname)
+            : (string) $loan->member_id;
+        $default_date = !empty($release->disbursedate) ? date('d-m-Y', strtotime($release->disbursedate)) : date('d-m-Y');
+
+        if ($this->input->post('issue_restructure')) {
+            $receipt_no = trim((string) $this->input->post('receipt_no'));
+            $receipt_date_raw = trim((string) $this->input->post('receipt_date'));
+            $description = trim((string) $this->input->post('description'));
+            if ($description === '') {
+                $description = 'Entry Restructuring of Loans';
+            }
+            $receipt_date = $receipt_date_raw !== '' ? format_date($receipt_date_raw) : '';
+            $lock_msg = ($receipt_date !== '' && function_exists('gl_reject_closed_date'))
+                ? gl_reject_closed_date($receipt_date) : false;
+            if ($receipt_no === '' || $receipt_date === '' || $receipt_date === '0000-00-00') {
+                $this->data['warning'] = lang('loan_restructure_required');
+            } elseif ($lock_msg) {
+                $this->data['warning'] = $lock_msg;
+            } elseif ($this->cash_receipt_model->receipt_no_exists($receipt_no)) {
+                $this->data['warning'] = lang('cash_receipt_no_exists');
+            } elseif (empty($lines)) {
+                $this->data['warning'] = lang('loan_disburse_entries_required');
+            } else {
+                $stored = array();
+                foreach ($lines as $line) {
+                    $debit = isset($line['debit']) ? round((float) $line['debit'], 2) : 0.0;
+                    $credit = isset($line['credit']) ? round((float) $line['credit'], 2) : 0.0;
+                    if ($debit <= 0.009 && $credit <= 0.009) {
+                        continue;
+                    }
+                    $stored[] = array(
+                        'account' => $line['account'],
+                        'debit' => $debit,
+                        'credit' => $credit,
+                        'amount' => round($debit + $credit, 2),
+                        'description' => isset($line['description']) ? $line['description'] : '',
+                    );
+                }
+                $receipt_data = array(
+                    'receipt_no' => $receipt_no,
+                    'receipt_date' => $receipt_date,
+                    'received_from' => $received_from,
+                    'received_from_type' => 'loan_restructure',
+                    'loan_release_lid' => $LID,
+                    'loan_repayment_lid' => null,
+                    'payment_method' => !empty($release->payment_method) ? $release->payment_method : 'Cash',
+                    'cheque_no' => '',
+                    'bank_name' => '',
+                    'description' => $description,
+                    'total_amount' => restructure_cash_in_from_lines($stored),
+                    'cancelled' => 0,
+                    'createdby' => current_user()->id,
+                    'PIN' => $pin,
+                    'created_at' => date('Y-m-d H:i:s'),
+                );
+                $receipt_id = $this->cash_receipt_model->create_cash_receipt($receipt_data, $stored);
+                if (!$receipt_id || !$this->loan_model->link_pending_release_to_cash_receipt($LID, $receipt_id)) {
+                    if ($receipt_id) {
+                        $this->cash_receipt_model->delete_cash_receipt($receipt_id);
+                    }
+                    $this->data['warning'] = lang('loan_restructure_issue_fail');
+                } else {
+                    $this->session->set_flashdata('message', lang('loan_restructure_issued'));
+                    redirect(current_lang() . '/cash_receipt/cash_receipt_view/' . encode_id($receipt_id), 'refresh');
+                    return;
+                }
+            }
+        }
+
+        $this->data['title'] = 'Entry Restructuring of Loans';
+        $this->data['loan'] = $loan;
+        $this->data['release'] = $release;
+        $this->data['lines'] = $lines;
+        $this->data['received_from'] = $received_from;
+        $this->data['cash_in'] = restructure_cash_in_from_lines($lines);
+        $this->data['next_receipt_no'] = $this->cash_receipt_model->get_next_receipt_no();
+        $this->data['default_date'] = $default_date;
+        $this->data['loanid'] = $loanid;
+        $this->data['content'] = 'cash_receipt/loan_restructure_issue';
+        $this->load->view('template', $this->data);
+    }
+
     private function _load_payment_methods() {
         $this->load->model('payment_method_config_model');
         $payment_methods = $this->payment_method_config_model->get_all_payment_methods();
@@ -1279,7 +1425,7 @@ class Cash_receipt extends CI_Controller {
 
     private function _normalize_received_from_type($type) {
         $type = strtolower(trim((string) $type));
-        $allowed = array('loan_repayment', 'member', 'supplier', 'customer', 'miscellaneous');
+        $allowed = array('loan_repayment', 'loan_restructure', 'member', 'supplier', 'customer', 'miscellaneous');
         if (!in_array($type, $allowed, true)) {
             return 'miscellaneous';
         }

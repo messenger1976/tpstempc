@@ -1630,6 +1630,8 @@ $pin = current_user()->PIN;
             $this->form_validation->set_rules('disburse_no', lang('loan_disburse_no'), 'required|callback_check_loan_disburse_no');
         }
 
+        $restructure_built = false;
+        $release_document = 'cash_disbursement';
         if ($this->form_validation->run() == TRUE) {
             $accounts = $this->input->post('account');
             $debits = $this->input->post('debit');
@@ -1751,11 +1753,20 @@ $pin = current_user()->PIN;
                         }
                     }
 
+                    $this->load->model('cash_receipt_model');
+                    $pending_receipt = $this->cash_receipt_model->get_unposted_loan_repayment_for_loan($old_lid);
+                    if ($pending_receipt) {
+                        $this->data['warning'] = sprintf(lang('loan_repay_pending_cash_receipt'), $pending_receipt->receipt_no);
+                        $offset_loans_selected = array();
+                        break;
+                    }
+
                     $waived_penalty_total = round($waived_penalty_total + $row['penalty_waived'], 2);
                     $waived_interest_total = round($waived_interest_total + $row['interest_waived'], 2);
-                    // Keep the product accounts so the waiver GL pairs can be
-                    // re-derived server-side instead of trusting the worksheet JS.
+                    // Product accounts for the server-built journal. The worksheet
+                    // preview is not the source of the posted lines.
                     $offset_accounts[(string) $old_lid] = array(
+                        'principle_account' => isset($assessed['principle_account']) ? (string) $assessed['principle_account'] : '',
                         'penalty_account' => isset($assessed['penalty_account']) ? (string) $assessed['penalty_account'] : '',
                         'interest_account' => isset($assessed['interest_account']) ? (string) $assessed['interest_account'] : '',
                         'penalty_waived_account' => isset($assessed['penalty_waived_account']) ? (string) $assessed['penalty_waived_account'] : '',
@@ -1769,14 +1780,77 @@ $pin = current_user()->PIN;
             $offset_total = round($offset_total, 2);
             $waived_total = round($waived_penalty_total + $waived_interest_total, 2);
 
-            // ------------------------------------------------------------------
-            // The "gross then waive" lines are built in JavaScript on the
-            // worksheet. Re-derive them here from the validated breakdown so a
-            // disabled, failed or tampered client can never record a waiver
-            // without its GL legs, nor post a different amount than the auditor
-            // will read back from loan_waiver_log.
-            // ------------------------------------------------------------------
-            if ($waived_total > 0.009) {
+            // Offsetting an old loan: the browser preview is discarded. The
+            // journal is built here from the approved new principal, the payment
+            // method account, and each old product's accounts.
+            if (!empty($offset_loans_selected) && empty($this->data['warning'])) {
+                $this->load->helper('loan_restructure');
+                $deduction_inputs = array();
+                $deduction_credit = array();
+                foreach (loan_disbursement_default_deductions() as $ded) {
+                    $deduction_credit[(string) $ded['account']] = $ded;
+                }
+                foreach ($line_items as $item) {
+                    $ded_account = isset($item['account']) ? (string) $item['account'] : '';
+                    $ded_credit = isset($item['credit']) ? floatval($item['credit']) : 0;
+                    if ($ded_credit > 0.009 && isset($deduction_credit[$ded_account])) {
+                        if (!isset($deduction_inputs[$ded_account])) {
+                            $deduction_inputs[$ded_account] = array(
+                                'account' => $ded_account,
+                                'amount' => 0.0,
+                                'description' => $deduction_credit[$ded_account]['description'],
+                            );
+                        }
+                        $deduction_inputs[$ded_account]['amount'] = round($deduction_inputs[$ded_account]['amount'] + $ded_credit, 2);
+                    }
+                }
+                $builder_loans = array();
+                foreach ($offset_loans_selected as $selected) {
+                    $builder_lid = (string) $selected['LID'];
+                    $builder_row = $selected['breakdown'];
+                    $builder_acct = isset($offset_accounts[$builder_lid]) ? $offset_accounts[$builder_lid] : array();
+                    $builder_loans[] = array(
+                        'LID' => $builder_lid,
+                        'principal' => $builder_row['principal'],
+                        'interest' => $builder_row['interest'],
+                        'penalty' => $builder_row['penalty'],
+                        'other' => $builder_row['other'],
+                        'penalty_waived' => $builder_row['penalty_waived'],
+                        'interest_waived' => $builder_row['interest_waived'],
+                        'principle_account' => isset($builder_acct['principle_account']) ? $builder_acct['principle_account'] : '',
+                        'interest_account' => isset($builder_acct['interest_account']) ? $builder_acct['interest_account'] : '',
+                        'penalty_account' => isset($builder_acct['penalty_account']) ? $builder_acct['penalty_account'] : '',
+                        'penalty_waived_account' => isset($builder_acct['penalty_waived_account']) ? $builder_acct['penalty_waived_account'] : '',
+                        'interest_waived_account' => isset($builder_acct['interest_waived_account']) ? $builder_acct['interest_waived_account'] : '',
+                    );
+                }
+                $pm_for_lines = (int) $this->input->post('payment_method');
+                $cash_for_lines = $this->loan_model->get_credit_account_for_payment_method($pm_for_lines);
+                $product_for_lines = $this->setting_model->loanproduct($loaninfo->product_type)->row();
+                $new_receivable = ($product_for_lines && !empty($product_for_lines->loan_principle_account))
+                    ? (string) $product_for_lines->loan_principle_account : '';
+                $built = build_restructure_journal(
+                    floatval($loaninfo->basic_amount),
+                    $cash_for_lines ? (string) $cash_for_lines : '',
+                    $new_receivable,
+                    $builder_loans,
+                    array_values($deduction_inputs)
+                );
+                if (empty($built['success'])) {
+                    $this->data['warning'] = !empty($built['message']) ? $built['message'] : lang('loan_evaluation_error');
+                } else {
+                    $line_items = $built['lines'];
+                    $total_debit = $built['total_debit'];
+                    $total_credit = $built['total_credit'];
+                    $restructure_built = true;
+                    $release_document = $built['document'];
+                }
+            }
+
+            // Legacy path for a waiver that did not go through the restructuring
+            // builder. Offset releases are built above and must not reach this
+            // block: it used to credit the waived income a second time.
+            if (empty($restructure_built) && $waived_total > 0.009) {
                 $waiver_contra_accounts = array();
                 foreach ($offset_accounts as $acct) {
                     foreach (array('penalty_waived_account', 'interest_waived_account') as $acct_key) {
@@ -1996,7 +2070,11 @@ $pin = current_user()->PIN;
                     if ($this->db->trans_status() === FALSE) {
                         $this->data['warning'] = lang('loan_evaluation_error') . ' Transaction was rolled back. Please try again or contact support.';
                     } else {
-                        $msg = lang('loan_release_saved');
+                        if ($release_document === 'cash_receipt') {
+                            $msg = lang('loan_restructure_saved_or');
+                        } else {
+                            $msg = lang('loan_release_saved');
+                        }
                         if (!empty($offset_loans_selected)) {
                             $msg .= ' ' . sprintf(lang('loan_offset_pending'), count($offset_loans_selected), number_format($offset_total, 2));
                         }
@@ -2004,7 +2082,11 @@ $pin = current_user()->PIN;
                             $msg .= ' ' . sprintf(lang('loan_waiver_pending_notice'), $waiver_pending);
                         }
                         $this->session->set_flashdata('message', $msg);
-                        redirect(current_lang() . '/loan/loan_disbursement', 'refresh');
+                        if ($release_document === 'cash_receipt') {
+                            redirect(current_lang() . '/cash_receipt/loan_restructure/' . encode_id($LID), 'refresh');
+                        } else {
+                            redirect(current_lang() . '/loan/loan_disbursement', 'refresh');
+                        }
                         return;
                     }
                 }

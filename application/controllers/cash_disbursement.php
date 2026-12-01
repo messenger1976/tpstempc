@@ -360,7 +360,26 @@ class Cash_disbursement extends CI_Controller {
                         $this->data['warning'] = lang('loan_waiver_pending_block');
                     } else {
                         $draft_items = $this->loan_model->get_disbursement_gl_items($loan_release_lid, current_user()->PIN);
-                        if (!empty($draft_items)) {
+                        $this->load->helper('loan_restructure');
+                        if (!empty($draft_items) && restructure_document_from_lines($draft_items) === 'cash_receipt') {
+                            $this->data['warning'] = lang('loan_restructure_use_receipt');
+                        } elseif (!empty($release->cash_receipt_id)) {
+                            $this->data['warning'] = lang('loan_restructure_use_receipt');
+                        }
+                        if (empty($this->data['warning']) && !empty($release->offset_loan_ids)) {
+                            $offset_ids = json_decode($release->offset_loan_ids, true);
+                            if (is_array($offset_ids)) {
+                                $this->load->model('cash_receipt_model');
+                                foreach ($offset_ids as $old_lid) {
+                                    $pending_receipt = $this->cash_receipt_model->get_unposted_loan_repayment_for_loan($old_lid);
+                                    if ($pending_receipt) {
+                                        $this->data['warning'] = sprintf(lang('loan_repay_pending_cash_receipt'), $pending_receipt->receipt_no);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        if (empty($this->data['warning']) && !empty($draft_items)) {
                             $line_items = array();
                             $total_debit = 0;
                             $total_credit = 0;
@@ -395,7 +414,7 @@ class Cash_disbursement extends CI_Controller {
             if ($disburse_id) {
                 $this->session->set_flashdata('message', lang('cash_disbursement_create_success'));
                 redirect(current_lang() . '/cash_disbursement/cash_disbursement_view/' . encode_id($disburse_id), 'refresh');
-            } else {
+            } else if (empty($this->data['warning'])) {
                 $this->data['warning'] = lang('cash_disbursement_create_fail');
             }
         }
@@ -835,6 +854,18 @@ class Cash_disbursement extends CI_Controller {
         $this->load->model('loan_model');
         $rows = $this->loan_model->get_member_pending_releases($pid);
         if (!empty($rows)) {
+            $this->load->helper('loan_restructure');
+            $payable = array();
+            foreach ($rows as $row) {
+                $items = isset($row->line_items) ? $row->line_items : array();
+                if (restructure_document_from_lines($items) === 'cash_receipt') {
+                    continue;
+                }
+                $payable[] = $row;
+            }
+            $rows = $payable;
+        }
+        if (!empty($rows)) {
             $status['success'] = 'Y';
             $status['data'] = $rows;
             unset($status['error']);
@@ -862,6 +893,18 @@ class Cash_disbursement extends CI_Controller {
                 }
             }
             $rows = $filtered;
+        }
+        if (!empty($rows)) {
+            $this->load->helper('loan_restructure');
+            $payable = array();
+            foreach ($rows as $row) {
+                $items = isset($row->line_items) ? $row->line_items : array();
+                if (restructure_document_from_lines($items) === 'cash_receipt') {
+                    continue;
+                }
+                $payable[] = $row;
+            }
+            $rows = $payable;
         }
         if (!empty($rows)) {
             $status['success'] = 'Y';

@@ -17,6 +17,7 @@ class Cash_receipt_model extends CI_Model {
         }
         $columns = array(
             'received_from_type' => "VARCHAR(32) NULL DEFAULT NULL",
+            'loan_release_lid' => "VARCHAR(50) NULL DEFAULT NULL",
             'loan_repayment_lid' => "VARCHAR(50) NULL DEFAULT NULL",
             'loan_repayment_receipt' => "VARCHAR(50) NULL DEFAULT NULL",
             'loan_repayment_applied' => "TINYINT(1) NOT NULL DEFAULT 0",
@@ -630,7 +631,7 @@ class Cash_receipt_model extends CI_Model {
 
         // Update remaining receipt header fields (payment_method already done above)
         $this->ensure_received_from_columns();
-        $allowed = array('receipt_no', 'receipt_date', 'received_from', 'received_from_type', 'loan_repayment_lid', 'loan_repayment_receipt', 'loan_repayment_applied', 'cheque_no', 'bank_name', 'description', 'total_amount', 'cancelled', 'updated_at');
+        $allowed = array('receipt_no', 'receipt_date', 'received_from', 'received_from_type', 'loan_release_lid', 'loan_repayment_lid', 'loan_repayment_receipt', 'loan_repayment_applied', 'cheque_no', 'bank_name', 'description', 'total_amount', 'cancelled', 'updated_at');
         $set_parts = array();
         $params = array();
         foreach ($allowed as $col) {

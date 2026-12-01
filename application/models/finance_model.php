@@ -4622,6 +4622,27 @@ $pin=current_user()->PIN;
      * @param string $account Savings account number
      * @return array List of savings_transaction rows
      */
+    /**
+     * SQL predicate: savings_transaction still worth a GL post attempt.
+     * Zero-amount rows are skipped by post_savings_to_gl without writing GL, so
+     * counting them as unposted leaves the Post to GL button stuck forever.
+     * Interest voids (ORIG_TYPE:INT) are kept even at amount 0 — they may need a mirror.
+     *
+     * @param string $st_alias Table/alias for savings_transaction
+     * @return string SQL boolean expression (no leading AND)
+     */
+    private function _savings_needs_gl_post_sql($st_alias = 'st') {
+        $a = preg_replace('/[^a-zA-Z0-9_]/', '', $st_alias);
+        if ($a === '') {
+            $a = 'st';
+        }
+        return "(ABS(COALESCE({$a}.amount, 0)) > 0.00001"
+            . " OR ("
+            . " UPPER(COALESCE({$a}.system_comment, '')) LIKE '%VOID TRANSACTION%'"
+            . " AND UPPER(COALESCE({$a}.system_comment, '')) LIKE '%ORIG_TYPE:INT%'"
+            . "))";
+    }
+
     function get_unposted_savings_transactions($account) {
         $pin = current_user()->PIN;
         $pin_esc = $this->db->escape($pin);
@@ -4629,7 +4650,9 @@ $pin=current_user()->PIN;
         // Use NOT IN subquery to avoid join condition quoting issues with CodeIgniter
         $subquery = "SELECT gl.refferenceID FROM general_ledger gl WHERE gl.fromtable = 'savings_transaction' AND gl.PIN = " . $pin_esc;
         $sql = "SELECT st.* FROM savings_transaction st WHERE st.account = " . $account_esc . " AND st.PIN = " . $pin_esc
-            . " AND st.receipt NOT IN (" . $subquery . ") ORDER BY st.trans_date ASC";
+            . " AND st.receipt NOT IN (" . $subquery . ")"
+            . " AND " . $this->_savings_needs_gl_post_sql('st')
+            . " ORDER BY st.trans_date ASC";
         return $this->db->query($sql)->result();
     }
 
@@ -5330,7 +5353,7 @@ $pin=current_user()->PIN;
             $this->db->select($this->_savings_balance_as_of_expr($as_of_date) . ' AS balance', FALSE);
         }
         $this->db->select("(SELECT COUNT(DISTINCT gl.id) FROM savings_transaction st INNER JOIN general_ledger gl ON gl.fromtable = 'savings_transaction' AND gl.refferenceID = st.receipt AND gl.PIN = st.PIN WHERE st.account = ma.account AND st.PIN = " . $pin_esc . ") AS gl_posted_count", FALSE);
-        $this->db->select("(SELECT COUNT(*) FROM savings_transaction st LEFT JOIN general_ledger gl ON gl.fromtable = 'savings_transaction' AND gl.refferenceID = st.receipt AND gl.PIN = st.PIN WHERE st.account = ma.account AND st.PIN = " . $pin_esc . " AND gl.id IS NULL) AS unposted_count", FALSE);
+        $this->db->select("(SELECT COUNT(*) FROM savings_transaction st LEFT JOIN general_ledger gl ON gl.fromtable = 'savings_transaction' AND gl.refferenceID = st.receipt AND gl.PIN = st.PIN WHERE st.account = ma.account AND st.PIN = " . $pin_esc . " AND gl.id IS NULL AND " . $this->_savings_needs_gl_post_sql('st') . ") AS unposted_count", FALSE);
         $this->db->from('members_account ma');
         $this->db->join('members m', 'ma.RFID = m.PID AND m.PIN = ma.PIN AND ma.tablename = \'members\'', 'left');
         $this->db->join('members_grouplist mg', 'ma.RFID = mg.GID AND mg.PIN = ma.PIN AND ma.tablename = \'members_grouplist\'', 'left');

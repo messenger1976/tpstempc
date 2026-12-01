@@ -47,11 +47,7 @@ class Contribution_Model extends CI_Model {
 
     function debit($pid, $member_id, $paymethod, $amount, $comment='', $cheque_num='', $date='') {
         $pin = current_user()->PIN;
-        $current_balance = $this->contribution_balance($pid, $member_id);
-        if (!$current_balance) {
-            $this->db->insert('members_contribution', array('PID' => $pid, 'member_id' => $member_id));
-            $current_balance = $this->contribution_balance($pid, $member_id);
-        }
+        $current_balance = $this->ensure_members_contribution($pid, $member_id, $pin);
         $previous_balance = $current_balance ? $current_balance->balance : 0;
 
 
@@ -89,14 +85,8 @@ class Contribution_Model extends CI_Model {
 
     function credit($pid, $member_id, $paymethod, $amount, $comment, $cheque_num,$month,$auto=0,$date='') {
        $pin = current_user()->PIN;
-        $current_balance = $this->contribution_balance($pid, $member_id);
-        $previous_balance = 0;
-        if ($current_balance) {
-            $previous_balance = $current_balance->balance;
-        }else{
-            //insert for the first time
-            $this->db->insert('members_contribution',array('PID'=>$pid,'member_id'=>$member_id));   
-        }
+        $current_balance = $this->ensure_members_contribution($pid, $member_id, $pin);
+        $previous_balance = $current_balance ? $current_balance->balance : 0;
 
         //check if available
         $check1 = $this->db->get_where('contribution_transaction',array('month'=>$month,'PID'=>$pid))->row();
@@ -152,9 +142,13 @@ class Contribution_Model extends CI_Model {
         if($date<>''){
         $this->db->set('createdon', $date);    
         }
-        if($comment != 'CONTRIBUTION_MIGRATED'){
-        $systemcomment = 'DEPOSIT';
-        }else{
+        if ($comment != 'CONTRIBUTION_MIGRATED') {
+            if (stripos((string) $comment, 'BEGINNING BALANCE') !== FALSE) {
+                $systemcomment = 'BEGINNING BALANCE';
+            } else {
+                $systemcomment = 'DEPOSIT';
+            }
+        } else {
             $systemcomment = 'CONTRIBUTION_MIGRATED';
         }
         $this->db->set('system_comment', $systemcomment);
@@ -173,6 +167,164 @@ class Contribution_Model extends CI_Model {
         $this->db->where('PID', $pid);
         $this->db->where('member_id', $member_id);
         return $this->db->get('members_contribution')->row();
+    }
+
+    /**
+     * Ensure members_contribution exists and carries the organisation PIN.
+     * Legacy rows often have PIN=0 because credit/debit previously omitted it.
+     *
+     * @return object|null balance row
+     */
+    function ensure_members_contribution($pid, $member_id, $pin = null) {
+        if ($pin === null) {
+            $pin = current_user()->PIN;
+        }
+        $row = $this->contribution_balance($pid, $member_id);
+        if (!$row) {
+            $this->db->insert('members_contribution', array(
+                'PID' => $pid,
+                'member_id' => $member_id,
+                'balance' => 0,
+                'PIN' => $pin,
+            ));
+            return $this->contribution_balance($pid, $member_id);
+        }
+        if (!isset($row->PIN) || intval($row->PIN) === 0) {
+            $this->db->where('PID', $pid);
+            $this->db->where('member_id', $member_id);
+            $this->db->update('members_contribution', array('PIN' => $pin));
+            $row->PIN = $pin;
+        }
+        return $row;
+    }
+
+    /**
+     * Backfill members_contribution.PIN from members / contribution_settings.
+     *
+     * @return int rows updated
+     */
+    function backfill_members_contribution_pin() {
+        $sql = "UPDATE members_contribution mc
+                LEFT JOIN members m ON m.PID = mc.PID AND TRIM(m.member_id) = TRIM(mc.member_id)
+                LEFT JOIN contribution_settings cs ON cs.PID = mc.PID AND TRIM(cs.member_id) = TRIM(mc.member_id)
+                SET mc.PIN = COALESCE(NULLIF(m.PIN, 0), NULLIF(cs.PIN, 0), mc.PIN)
+                WHERE mc.PIN = 0 OR mc.PIN IS NULL";
+        $this->db->query($sql);
+        return $this->db->affected_rows();
+    }
+
+    /**
+     * Repair a posted CBU setting that has no BEGINNING BALANCE sub-ledger row
+     * and/or a mismatched Masterfile balance / GL amount.
+     *
+     * @param int $setting_id contribution_settings.id
+     * @return array {success, message, receipt}
+     */
+    function repair_posted_cbu_beginning_balance($setting_id) {
+        $pin = current_user()->PIN;
+        $setting = $this->search_contribution_setting_id($setting_id);
+        if (!$setting || (isset($setting->PIN) && intval($setting->PIN) !== intval($pin))) {
+            return array('success' => false, 'message' => 'CBU setting not found.');
+        }
+        if (empty($setting->posted)) {
+            return array('success' => false, 'message' => 'CBU setting is not posted.');
+        }
+
+        $pid = trim($setting->PID);
+        $member_id = trim($setting->member_id);
+        $amount = floatval($setting->amount);
+        $trans_date = !empty($setting->posting_date) ? date('Y-m-d', strtotime($setting->posting_date)) : date('Y-m-d');
+        if ($amount <= 0) {
+            return array('success' => false, 'message' => 'Invalid CBU setting amount.');
+        }
+
+        $this->ensure_members_contribution($pid, $member_id, $pin);
+
+        $pin_esc = $this->db->escape($pin);
+        $pid_esc = $this->db->escape($pid);
+        $mid_esc = $this->db->escape($member_id);
+        $bb_sql = "SELECT * FROM contribution_transaction
+                   WHERE PIN = {$pin_esc}
+                     AND PID = {$pid_esc}
+                     AND TRIM(member_id) = {$mid_esc}
+                     AND (
+                         UPPER(COALESCE(comment,'')) LIKE '%BEGINNING BALANCE%'
+                         OR UPPER(COALESCE(system_comment,'')) LIKE '%BEGINNING BALANCE%'
+                     )
+                     AND UPPER(COALESCE(comment,'')) NOT LIKE '%VOID%'
+                     AND UPPER(COALESCE(system_comment,'')) NOT LIKE '%VOID%'
+                     AND trans_type = 'CR'
+                   ORDER BY id ASC
+                   LIMIT 1";
+        $bb_tx = $this->db->query($bb_sql)->row();
+
+        $receipt = null;
+        $this->db->trans_start();
+
+        if (!$bb_tx) {
+            $balance_row = $this->contribution_balance($pid, $member_id);
+            $current_balance = $balance_row ? floatval($balance_row->balance) : 0;
+            // Set balance to the posted setting amount (orphan repair), then write the missing CR.
+            $this->db->where('PID', $pid);
+            $this->db->where('member_id', $member_id);
+            $this->db->update('members_contribution', array('balance' => $amount, 'PIN' => $pin));
+
+            $receipt = $this->receiptNo();
+            $this->db->insert('contribution_transaction', array(
+                'receipt' => $receipt,
+                'member_id' => $member_id,
+                'trans_type' => 'CR',
+                'paymethod' => 'ADJUSTMENT',
+                'cheque_num' => '',
+                'amount' => $amount,
+                'previous_balance' => $current_balance,
+                'PID' => $pid,
+                'comment' => 'BEGINNING BALANCE',
+                'system_comment' => 'BEGINNING BALANCE',
+                'month' => '',
+                'auto' => 0,
+                'PIN' => $pin,
+                'createdon' => $trans_date . ' 08:00:00',
+                'createdby' => $this->session->userdata('user_id'),
+            ));
+            if ($this->db->affected_rows() <= 0) {
+                $this->db->_trans_status = FALSE;
+                $this->db->trans_complete();
+                return array('success' => false, 'message' => 'Failed to create missing BEGINNING BALANCE transaction.');
+            }
+        } else {
+            $receipt = $bb_tx->receipt;
+            if (abs(floatval($bb_tx->amount) - $amount) > 0.009) {
+                $delta = $amount - floatval($bb_tx->amount);
+                $this->db->where('id', $bb_tx->id);
+                $this->db->update('contribution_transaction', array('amount' => $amount));
+                $this->db->where('PID', $pid);
+                $this->db->where('member_id', $member_id);
+                $this->db->set('balance', 'balance+' . $delta, FALSE);
+                $this->db->update('members_contribution');
+            }
+        }
+
+        // Sync GL CBU line to the setting amount (CBU-only Journal 8).
+        $gl_ok = $this->post_contribution_to_gl($setting_id, 1, $pid, $member_id, $amount, $trans_date);
+        if (!$gl_ok) {
+            $this->db->_trans_status = FALSE;
+            $this->db->trans_complete();
+            return array('success' => false, 'message' => 'Sub-ledger repaired but GL sync failed. Check Capital Build Up Account.');
+        }
+
+        $this->db->trans_complete();
+        if ($this->db->trans_status() === FALSE) {
+            return array('success' => false, 'message' => 'Repair failed.');
+        }
+
+        $balance_row = $this->contribution_balance($pid, $member_id);
+        return array(
+            'success' => true,
+            'message' => 'CBU beginning balance repaired. Masterfile balance is now '
+                . number_format($balance_row ? $balance_row->balance : $amount, 2),
+            'receipt' => $receipt,
+        );
     }
 
     /**
@@ -316,10 +468,12 @@ class Contribution_Model extends CI_Model {
         $is_void = "($c LIKE 'VOID%' OR $s LIKE 'VOID%')";
         $is_bb = "($c LIKE '%BEGINNING BALANCE%')";
         $is_mig = "($s LIKE '%CONTRIBUTION_MIGRATED%' OR $c LIKE '%CONTRIBUTION_MIGRATED%')";
-        $is_cr = "($p LIKE '%CASH RECEIPT%' OR $c LIKE '%CASH RECEIPT%' OR $c REGEXP '^(CV|OR|CR)[\\\\s#\\\\-/]')";
-        $is_cd = "($p LIKE '%CASH DISBURSEMENT%' OR $c LIKE '%CASH DISBURSEMENT%' OR $c REGEXP '^(CDS|CD)[\\\\s#\\\\-/]')";
-        $is_jv = "($p LIKE '%JOURNAL%' OR $c LIKE '%JOURNAL%' OR $c REGEXP '^JV[\\\\s#\\\\-/]')";
-        $is_loan = "($c LIKE '%LOAN%' OR $c REGEXP '^LN[\\\\s#\\\\-/]')";
+        // MySQL REGEXP: keep '-' at end of the class. '[\s#\-/]' becomes an invalid
+        // range (\ to /) and raises error 1139. Prefer POSIX [[:space:]] over \s.
+        $is_cr = "($p LIKE '%CASH RECEIPT%' OR $c LIKE '%CASH RECEIPT%' OR $c REGEXP '^(CV|OR|CR)[[:space:]#/-]')";
+        $is_cd = "($p LIKE '%CASH DISBURSEMENT%' OR $c LIKE '%CASH DISBURSEMENT%' OR $c REGEXP '^(CDS|CD)[[:space:]#/-]')";
+        $is_jv = "($p LIKE '%JOURNAL%' OR $c LIKE '%JOURNAL%' OR $c REGEXP '^JV[[:space:]#/-]')";
+        $is_loan = "($c LIKE '%LOAN%' OR $c REGEXP '^LN[[:space:]#/-]')";
         $is_auto = "(IFNULL(auto,0) = 1)";
 
         switch ($source) {
@@ -614,103 +768,84 @@ class Contribution_Model extends CI_Model {
         $existing_entry = $this->db->get('general_ledger')->row();
         
         if ($posted == 1) {
-            // Posting to GL - Create entries
-            if (empty($existing_entry)) {
-                // Create ledger entry
-                $ledger_entry = array(
-                    'date' => $trans_date,
-                    'PIN' => $pin
-                );
-                $this->db->insert('general_ledger_entry', $ledger_entry);
-                $ledger_entry_id = $this->db->insert_id();
-                
-                // Get account info for Capital Build Up Account
-                $capital_account_info = account_row_info($capital_build_up_account);
-                if (!$capital_account_info) {
-                    return FALSE; // Account not found
+            // Posting to GL - CBU side only (Journal 8). Offset belongs in Finance → Beginning Balances.
+            $capital_account_info = account_row_info($capital_build_up_account);
+            if (!$capital_account_info) {
+                return FALSE;
+            }
+
+            $amount = floatval($amount);
+            $is_equity = $this->is_equity_account_type($capital_account_info->account_type);
+            $debit = $is_equity ? 0 : $amount;
+            $credit = $is_equity ? $amount : 0;
+
+            if (!empty($existing_entry)) {
+                // Keep one CBU line; sync amount if setting was corrected after a partial post.
+                $existing_amount = floatval($existing_entry->credit) + floatval($existing_entry->debit);
+                if (abs($existing_amount - $amount) > 0.009
+                    || trim((string) $existing_entry->account) !== trim((string) $capital_build_up_account)
+                    || intval($existing_entry->journalID) !== 8) {
+                    $this->db->where('id', $existing_entry->id);
+                    $this->db->where('PIN', $pin);
+                    $this->db->update('general_ledger', array(
+                        'journalID' => 8,
+                        'date' => $trans_date,
+                        'description' => 'CBU Beginning Balance - ' . $member_id,
+                        'account' => $capital_build_up_account,
+                        'debit' => $debit,
+                        'credit' => $credit,
+                        'account_type' => $capital_account_info->account_type,
+                        'sub_account_type' => isset($capital_account_info->sub_account_type) ? $capital_account_info->sub_account_type : null,
+                        'PID' => $pid,
+                        'member_id' => $member_id,
+                    ));
                 }
-                
-                // Prepare ledger data
-                $ledger = array(
-                    'journalID' => 7, // Journal ID for Contribution (adjust if your system uses different ID)
-                    'refferenceID' => $id,
-                    'entryid' => $ledger_entry_id,
-                    'date' => $trans_date,
-                    'description' => 'Contribution Beginning Balance - ' . $member_id,
-                    'linkto' => 'contribution_settings.id',
-                    'fromtable' => 'contribution_settings',
-                    'paid' => 0,
-                    'PID' => $pid,
-                    'member_id' => $member_id,
-                    'PIN' => $pin,
-                );
-                
-                // Equity CBU (normal credit balance): Debit Opening Balance / Cash, Credit CBU.
-                // Asset-style CBU (legacy): Debit CBU, Credit Member Payable.
-                // IMPORTANT: chart equity types are usually 30000/40000 (also legacy 30/40).
-                // Checking only 30/40 previously treated equity as asset and debited CBU/30130.
-                if ($this->is_equity_account_type($capital_account_info->account_type)) {
-                    $offset_account = $this->get_cash_account_for_contribution('ADJUSTMENT');
-                    if (empty($offset_account)) {
-                        $offset_account = $this->get_cash_account_for_contribution('CASH');
-                    }
-                    if (empty($offset_account)) {
-                        $offset_account = 1010001;
-                    }
-                    $offset_account_info = account_row_info($offset_account);
-                    if (!$offset_account_info) {
-                        return FALSE;
-                    }
-
-                    // Debit: Opening Balance / Cash / Adjustment
-                    $ledger['account'] = $offset_account;
-                    $ledger['debit'] = $amount;
-                    $ledger['credit'] = 0;
-                    $ledger['account_type'] = $offset_account_info->account_type;
-                    $ledger['sub_account_type'] = isset($offset_account_info->sub_account_type) ? $offset_account_info->sub_account_type : null;
-                    $this->db->insert('general_ledger', $ledger);
-
-                    // Credit: Capital Build Up (equity increases on credit)
-                    $ledger['account'] = $capital_build_up_account;
-                    $ledger['debit'] = 0;
-                    $ledger['credit'] = $amount;
-                    $ledger['account_type'] = $capital_account_info->account_type;
-                    $ledger['sub_account_type'] = isset($capital_account_info->sub_account_type) ? $capital_account_info->sub_account_type : null;
-                    $this->db->insert('general_ledger', $ledger);
-                } else {
-                    // Capital Build Up treated as Asset - Debit CBU, Credit Member Contribution Payable
-                    $ledger['account'] = $capital_build_up_account;
-                    $ledger['debit'] = $amount;
-                    $ledger['credit'] = 0;
-                    $ledger['account_type'] = $capital_account_info->account_type;
-                    $ledger['sub_account_type'] = isset($capital_account_info->sub_account_type) ? $capital_account_info->sub_account_type : null;
-                    $this->db->insert('general_ledger', $ledger);
-
-                    $member_payable_account = 2000002;
-                    $payable_account_info = account_row_info($member_payable_account);
-
-                    if (!$payable_account_info) {
-                        $cash_account = $this->get_cash_account_for_contribution('CASH');
-                        if (empty($cash_account)) {
-                            $cash_account = 1010001;
-                        }
-                        $payable_account_info = account_row_info($cash_account);
-                        if (!$payable_account_info) {
-                            return FALSE;
-                        }
-                        $member_payable_account = $cash_account;
-                    }
-
-                    $ledger['account'] = $member_payable_account;
-                    $ledger['debit'] = 0;
-                    $ledger['credit'] = $amount;
-                    $ledger['account_type'] = $payable_account_info->account_type;
-                    $ledger['sub_account_type'] = isset($payable_account_info->sub_account_type) ? $payable_account_info->sub_account_type : null;
-                    $this->db->insert('general_ledger', $ledger);
-                }
-                
                 return TRUE;
             }
+
+            if (function_exists('gl_reject_closed_date')) {
+                $lock_msg = gl_reject_closed_date($trans_date);
+                if ($lock_msg) {
+                    log_message('error', 'CBU BB GL blocked by books close: ' . $lock_msg);
+                    return FALSE;
+                }
+            }
+
+            $ledger_entry = array(
+                'date' => $trans_date,
+                'PIN' => $pin
+            );
+            $this->db->insert('general_ledger_entry', $ledger_entry);
+            $ledger_entry_id = $this->db->insert_id();
+            if (!$ledger_entry_id) {
+                return FALSE;
+            }
+
+            $ledger = array(
+                'journalID' => 8, // Beginning Balance journal (same as Savings/Finance BB)
+                'refferenceID' => $id,
+                'entryid' => $ledger_entry_id,
+                'date' => $trans_date,
+                'description' => 'CBU Beginning Balance - ' . $member_id,
+                'linkto' => 'contribution_settings.id',
+                'fromtable' => 'contribution_settings',
+                'paid' => 0,
+                'PID' => $pid,
+                'member_id' => $member_id,
+                'PIN' => $pin,
+                'account' => $capital_build_up_account,
+                // Equity CBU: credit increases capital. Legacy asset CBU: debit increases asset.
+                'debit' => $debit,
+                'credit' => $credit,
+                'account_type' => $capital_account_info->account_type,
+                'sub_account_type' => isset($capital_account_info->sub_account_type) ? $capital_account_info->sub_account_type : null,
+            );
+            $this->db->insert('general_ledger', $ledger);
+            if ($this->db->affected_rows() <= 0) {
+                return FALSE;
+            }
+
+            return TRUE;
         } else {
             // Unposting - reverse GL with reversing entry (keep original for audit)
             if (!empty($existing_entry)) {
@@ -855,8 +990,9 @@ class Contribution_Model extends CI_Model {
         if (strpos($comment, 'VOID') === 0 || strpos($system, 'VOID') === 0) {
             return array('success' => false, 'message' => 'Void entries cannot be posted to GL from this screen');
         }
-        if (strpos($comment, 'BEGINNING BALANCE') !== FALSE) {
-            return array('success' => false, 'message' => 'Beginning Balance is posted from the CBU Setting List, not this screen');
+        if (strpos($comment, 'BEGINNING BALANCE') !== FALSE
+            || strpos($system, 'BEGINNING BALANCE') !== FALSE) {
+            return $this->post_contribution_bb_receipt_to_gl($receipt);
         }
         if ($paymethod === 'JOURNAL' || strpos($paymethod, 'JOURNAL') !== FALSE
             || $paymethod === 'CASH RECEIPT' || strpos($paymethod, 'CASH RECEIPT') !== FALSE
@@ -1006,11 +1142,38 @@ class Contribution_Model extends CI_Model {
         $member_id = $settings->member_id;
         $amount = floatval($settings->amount);
         $comment = 'VOID BEGINNING BALANCE' . ($reason !== '' ? (' — ' . $reason) : '');
-        $receipt = $this->contribution_transaction('DR', $pid, $member_id, $amount, 'JOURNAL', $comment, '', '', 0, date('Y-m-d H:i:s'));
-        if (!$receipt) {
-            $this->db->_trans_status = FALSE;
-            $this->db->trans_complete();
-            return array('success' => false, 'message' => 'Failed to reverse CBU sub-ledger balance.');
+
+        // Only reverse sub-ledger when a non-void BEGINNING BALANCE CR still exists
+        // (orphan Posted rows may have GL/flag without an SL credit).
+        $pin_esc = $this->db->escape($pin);
+        $pid_esc = $this->db->escape($pid);
+        $mid_esc = $this->db->escape(trim($member_id));
+        $bb_tx = $this->db->query(
+            "SELECT id FROM contribution_transaction
+             WHERE PIN = {$pin_esc}
+               AND PID = {$pid_esc}
+               AND TRIM(member_id) = {$mid_esc}
+               AND trans_type = 'CR'
+               AND (
+                   UPPER(COALESCE(comment,'')) LIKE '%BEGINNING BALANCE%'
+                   OR UPPER(COALESCE(system_comment,'')) LIKE '%BEGINNING BALANCE%'
+               )
+               AND UPPER(COALESCE(comment,'')) NOT LIKE '%VOID%'
+               AND UPPER(COALESCE(system_comment,'')) NOT LIKE '%VOID%'
+             LIMIT 1"
+        )->row();
+
+        $receipt = null;
+        if ($bb_tx) {
+            $receipt = $this->contribution_transaction('DR', $pid, $member_id, $amount, 'JOURNAL', $comment, '', '', 0, date('Y-m-d H:i:s'));
+            if (!$receipt) {
+                $this->db->_trans_status = FALSE;
+                $this->db->trans_complete();
+                return array('success' => false, 'message' => 'Failed to reverse CBU sub-ledger balance.');
+            }
+        } else {
+            // Orphan posted flag: ensure masterfile balance is not left negative.
+            $this->ensure_members_contribution($pid, $member_id, $pin);
         }
 
         $this->post_to_gl($id, 0);
@@ -1019,6 +1182,455 @@ class Contribution_Model extends CI_Model {
             return array('success' => false, 'message' => 'Void failed.');
         }
         return array('success' => true, 'message' => 'CBU beginning balance voided with reversing GL and sub-ledger entry.', 'receipt' => $receipt);
+    }
+
+    /**
+     * Default migration as-of date for CBU beginning balances.
+     */
+    function cbu_bb_default_as_of_date() {
+        return '2024-12-31';
+    }
+
+    /**
+     * Resolve configured Capital Build Up COA + account_chart row.
+     *
+     * @return object|null {account, info} or null
+     */
+    function get_cbu_capital_account() {
+        $this->load->model('setting_model');
+        $global_contribution = $this->setting_model->global_contribution_info();
+        $coa = isset($global_contribution->capital_build_up_account) ? trim((string) $global_contribution->capital_build_up_account) : '';
+        if ($coa === '') {
+            return null;
+        }
+        $info = account_row_info($coa);
+        if (!$info) {
+            return null;
+        }
+        return (object) array('account' => $coa, 'info' => $info);
+    }
+
+    /**
+     * Post a contribution_transaction BEGINNING BALANCE receipt as CBU-only GL (Journal 8).
+     *
+     * @param string $receipt
+     * @return array {success, message}
+     */
+    function post_contribution_bb_receipt_to_gl($receipt) {
+        $pin = current_user()->PIN;
+        if ($receipt === null || $receipt === '') {
+            return array('success' => false, 'message' => 'Invalid receipt');
+        }
+
+        $this->db->where('receipt', $receipt);
+        $this->db->where('PIN', $pin);
+        $trans = $this->db->get('contribution_transaction')->row();
+        if (!$trans) {
+            return array('success' => false, 'message' => 'Transaction not found');
+        }
+
+        if ($this->is_contribution_receipt_posted_to_gl($receipt)) {
+            return array('success' => true, 'message' => 'Transaction already posted to GL');
+        }
+
+        $cbu = $this->get_cbu_capital_account();
+        if (!$cbu) {
+            return array('success' => false, 'message' => 'Capital Build Up Account is not configured or missing from chart of accounts');
+        }
+
+        $amount = floatval($trans->amount);
+        if ($amount <= 0) {
+            return array('success' => false, 'message' => 'Invalid amount');
+        }
+
+        $trans_date = !empty($trans->createdon) ? date('Y-m-d', strtotime($trans->createdon)) : date('Y-m-d');
+        if (function_exists('gl_reject_closed_date')) {
+            $lock_msg = gl_reject_closed_date($trans_date);
+            if ($lock_msg) {
+                return array('success' => false, 'message' => $lock_msg);
+            }
+        }
+
+        $trans_type = strtoupper(trim($trans->trans_type));
+        $is_equity = $this->is_equity_account_type($cbu->info->account_type);
+        // Equity: CR → credit CBU; DR → debit CBU. Asset CBU flips those sides.
+        $credit_cbu = ($trans_type !== 'DR');
+        if (!$is_equity) {
+            $credit_cbu = !$credit_cbu;
+        }
+
+        $member_id = isset($trans->member_id) ? $trans->member_id : '';
+        $pid = isset($trans->PID) ? $trans->PID : '';
+
+        $this->db->trans_start();
+        $this->db->insert('general_ledger_entry', array('date' => $trans_date, 'PIN' => $pin));
+        $ledger_entry_id = $this->db->insert_id();
+        if (!$ledger_entry_id) {
+            $this->db->trans_complete();
+            return array('success' => false, 'message' => 'Failed to create GL entry header');
+        }
+
+        $ledger = array(
+            'journalID' => 8,
+            'refferenceID' => $receipt,
+            'entryid' => $ledger_entry_id,
+            'date' => $trans_date,
+            'description' => 'CBU Beginning Balance - ' . $member_id . ' (Receipt: ' . $receipt . ')',
+            'linkto' => 'contribution_transaction.receipt',
+            'fromtable' => 'contribution_transaction',
+            'paid' => 0,
+            'PID' => $pid,
+            'member_id' => $member_id,
+            'PIN' => $pin,
+            'account' => $cbu->account,
+            'debit' => $credit_cbu ? 0 : $amount,
+            'credit' => $credit_cbu ? $amount : 0,
+            'account_type' => $cbu->info->account_type,
+            'sub_account_type' => isset($cbu->info->sub_account_type) ? $cbu->info->sub_account_type : null,
+        );
+        $this->db->insert('general_ledger', $ledger);
+        if ($this->db->affected_rows() <= 0) {
+            $this->db->trans_complete();
+            return array('success' => false, 'message' => 'Failed to insert CBU BB GL line');
+        }
+
+        $this->db->trans_complete();
+        if ($this->db->trans_status() === FALSE) {
+            return array('success' => false, 'message' => 'GL posting failed');
+        }
+        return array('success' => true, 'message' => 'CBU beginning balance posted to GL (CBU account only)');
+    }
+
+    /**
+     * Tag contribution_transaction rows on a given date as BEGINNING BALANCE / ADJUSTMENT.
+     *
+     * @param string $as_of_date Y-m-d
+     * @return array
+     */
+    function tag_contribution_transactions_as_beginning_balance($as_of_date) {
+        $pin = current_user()->PIN;
+        $as_of_date = date('Y-m-d', strtotime($as_of_date));
+        $result = array(
+            'tagged' => 0,
+            'already_bb' => 0,
+            'skipped_void' => 0,
+            'skipped_journal' => 0,
+            'total' => 0,
+            'errors' => array()
+        );
+
+        $this->db->where('PIN', $pin);
+        $this->db->where('DATE(createdon) = ' . $this->db->escape($as_of_date), NULL, FALSE);
+        $rows = $this->db->get('contribution_transaction')->result();
+        $result['total'] = count($rows);
+
+        foreach ($rows as $row) {
+            $comment = strtoupper(trim(isset($row->comment) ? $row->comment : ''));
+            $system = strtoupper(trim(isset($row->system_comment) ? $row->system_comment : ''));
+            $paymethod = strtoupper(trim(isset($row->paymethod) ? $row->paymethod : ''));
+
+            if (strpos($comment, 'VOID') !== FALSE || strpos($system, 'VOID') !== FALSE) {
+                $result['skipped_void']++;
+                continue;
+            }
+            if ($paymethod === 'JOURNAL' || strpos($paymethod, 'JOURNAL') !== FALSE
+                || strpos($paymethod, 'CASH RECEIPT') !== FALSE
+                || strpos($paymethod, 'CASH DISBURSEMENT') !== FALSE) {
+                $result['skipped_journal']++;
+                continue;
+            }
+            if (strpos($comment, 'BEGINNING BALANCE') !== FALSE
+                && $paymethod === 'ADJUSTMENT'
+                && strpos($system, 'BEGINNING BALANCE') !== FALSE) {
+                $result['already_bb']++;
+                continue;
+            }
+
+            $this->db->where('id', $row->id);
+            $this->db->where('PIN', $pin);
+            $ok = $this->db->update('contribution_transaction', array(
+                'comment' => 'BEGINNING BALANCE',
+                'system_comment' => 'BEGINNING BALANCE',
+                'paymethod' => 'ADJUSTMENT'
+            ));
+            if ($ok) {
+                $result['tagged']++;
+            } else {
+                $result['errors'][] = 'Failed tagging receipt ' . $row->receipt;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Summarise tagged CBU BB amounts for an as-of date (single CBU COA).
+     *
+     * @param string $as_of_date Y-m-d
+     * @return array
+     */
+    function get_cbu_bb_coa_summary($as_of_date) {
+        $pin = current_user()->PIN;
+        $as_of_date = date('Y-m-d', strtotime($as_of_date));
+        $cbu = $this->get_cbu_capital_account();
+        if (!$cbu) {
+            return array();
+        }
+
+        $pin_esc = $this->db->escape($pin);
+        $date_esc = $this->db->escape($as_of_date);
+        $sql = "SELECT
+                    SUM(CASE WHEN UPPER(TRIM(ct.trans_type)) = 'DR' THEN 0 ELSE CAST(ct.amount AS DECIMAL(18,2)) END) AS credit_total,
+                    SUM(CASE WHEN UPPER(TRIM(ct.trans_type)) = 'DR' THEN CAST(ct.amount AS DECIMAL(18,2)) ELSE 0 END) AS debit_total,
+                    COUNT(DISTINCT ct.receipt) AS tx_count,
+                    SUM(CASE WHEN posted.receipt IS NULL THEN 1 ELSE 0 END) AS unposted_count
+                FROM contribution_transaction ct
+                LEFT JOIN (
+                    SELECT DISTINCT refferenceID AS receipt, PIN
+                    FROM general_ledger
+                    WHERE fromtable = 'contribution_transaction' AND PIN = {$pin_esc}
+                ) posted ON posted.receipt = ct.receipt AND posted.PIN = ct.PIN
+                WHERE ct.PIN = {$pin_esc}
+                  AND DATE(ct.createdon) = {$date_esc}
+                  AND (
+                      UPPER(COALESCE(ct.comment, '')) LIKE '%BEGINNING BALANCE%'
+                      OR UPPER(COALESCE(ct.system_comment, '')) LIKE '%BEGINNING BALANCE%'
+                  )
+                  AND UPPER(COALESCE(ct.comment, '')) NOT LIKE '%VOID%'
+                  AND UPPER(COALESCE(ct.system_comment, '')) NOT LIKE '%VOID%'";
+        $row = $this->db->query($sql)->row();
+        if (!$row || intval($row->tx_count) === 0) {
+            return array();
+        }
+
+        $credit = floatval($row->credit_total);
+        $debit = floatval($row->debit_total);
+        return array((object) array(
+            'coa_account' => $cbu->account,
+            'coa_name' => isset($cbu->info->name) ? $cbu->info->name : $cbu->account,
+            'credit_total' => $credit,
+            'debit_total' => $debit,
+            'net_credit' => $credit - $debit,
+            'tx_count' => intval($row->tx_count),
+            'unposted_count' => intval($row->unposted_count),
+        ));
+    }
+
+    /**
+     * Remove non-CBU GL lines from BB receipts (contribution_transaction) on as-of date.
+     * Also strips offset sides from contribution_settings BB GL for the same date.
+     *
+     * @param string $as_of_date Y-m-d
+     * @return array
+     */
+    function strip_cbu_bb_gl_offset_sides($as_of_date) {
+        $pin = current_user()->PIN;
+        $as_of_date = date('Y-m-d', strtotime($as_of_date));
+        $result = array(
+            'stripped_receipts' => 0,
+            'lines_removed' => 0,
+            'skipped' => 0,
+            'errors' => array()
+        );
+
+        $cbu = $this->get_cbu_capital_account();
+        if (!$cbu) {
+            $result['errors'][] = 'Capital Build Up Account is not configured';
+            return $result;
+        }
+        $liability = trim((string) $cbu->account);
+
+        if (function_exists('gl_reject_closed_date')) {
+            $lock_msg = gl_reject_closed_date($as_of_date);
+            if ($lock_msg) {
+                $result['errors'][] = $lock_msg;
+                return $result;
+            }
+        }
+
+        $pin_esc = $this->db->escape($pin);
+        $date_esc = $this->db->escape($as_of_date);
+
+        // Transaction-based BB receipts
+        $sql = "SELECT ct.receipt
+                FROM contribution_transaction ct
+                WHERE ct.PIN = {$pin_esc}
+                  AND DATE(ct.createdon) = {$date_esc}
+                  AND (
+                      UPPER(COALESCE(ct.comment, '')) LIKE '%BEGINNING BALANCE%'
+                      OR UPPER(COALESCE(ct.system_comment, '')) LIKE '%BEGINNING BALANCE%'
+                  )
+                  AND UPPER(COALESCE(ct.comment, '')) NOT LIKE '%VOID%'";
+        $txs = $this->db->query($sql)->result();
+        foreach ($txs as $tx) {
+            $removed = $this->_strip_non_cbu_gl_lines('contribution_transaction', $tx->receipt, $liability);
+            if ($removed > 0) {
+                $result['stripped_receipts']++;
+                $result['lines_removed'] += $removed;
+            } else {
+                $result['skipped']++;
+            }
+        }
+
+        // Masterfile BB rows posted on this date
+        $sql2 = "SELECT cs.id
+                 FROM contribution_settings cs
+                 WHERE cs.PIN = {$pin_esc}
+                   AND cs.posted = 1
+                   AND DATE(cs.posting_date) = {$date_esc}";
+        $settings = $this->db->query($sql2)->result();
+        foreach ($settings as $setting) {
+            $removed = $this->_strip_non_cbu_gl_lines('contribution_settings', $setting->id, $liability);
+            if ($removed > 0) {
+                $result['stripped_receipts']++;
+                $result['lines_removed'] += $removed;
+            } else {
+                $result['skipped']++;
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Delete GL lines that are not the CBU COA for a given fromtable/refferenceID.
+     *
+     * @return int lines removed
+     */
+    function _strip_non_cbu_gl_lines($fromtable, $refference_id, $cbu_account) {
+        $pin = current_user()->PIN;
+        $this->db->where('refferenceID', $refference_id);
+        $this->db->where('fromtable', $fromtable);
+        $this->db->where('PIN', $pin);
+        $gl_lines = $this->db->get('general_ledger')->result();
+        if (empty($gl_lines)) {
+            return 0;
+        }
+
+        $removed = 0;
+        foreach ($gl_lines as $line) {
+            if (trim((string) $line->account) === trim((string) $cbu_account)) {
+                $this->db->where('id', $line->id);
+                $this->db->update('general_ledger', array(
+                    'journalID' => 8,
+                    'description' => 'CBU Beginning Balance [' . $fromtable . ':' . $refference_id . ']'
+                ));
+                continue;
+            }
+            $this->db->where('id', $line->id);
+            $this->db->where('PIN', $pin);
+            if ($this->db->delete('general_ledger')) {
+                $removed++;
+            }
+        }
+        return $removed;
+    }
+
+    /**
+     * Post all unposted BEGINNING BALANCE contribution_transaction rows for an as-of date.
+     *
+     * @param string $as_of_date Y-m-d
+     * @return array
+     */
+    function post_unposted_cbu_beginning_balances_to_gl($as_of_date) {
+        $pin = current_user()->PIN;
+        $as_of_date = date('Y-m-d', strtotime($as_of_date));
+        $result = array(
+            'posted' => 0,
+            'failed' => 0,
+            'errors' => array(),
+            'coa_totals' => array()
+        );
+
+        $pin_esc = $this->db->escape($pin);
+        $date_esc = $this->db->escape($as_of_date);
+        $sql = "SELECT ct.*
+                FROM contribution_transaction ct
+                LEFT JOIN (
+                    SELECT DISTINCT refferenceID AS receipt, PIN
+                    FROM general_ledger
+                    WHERE fromtable = 'contribution_transaction' AND PIN = {$pin_esc}
+                ) posted ON posted.receipt = ct.receipt AND posted.PIN = ct.PIN
+                WHERE ct.PIN = {$pin_esc}
+                  AND DATE(ct.createdon) = {$date_esc}
+                  AND (
+                      UPPER(COALESCE(ct.comment, '')) LIKE '%BEGINNING BALANCE%'
+                      OR UPPER(COALESCE(ct.system_comment, '')) LIKE '%BEGINNING BALANCE%'
+                  )
+                  AND UPPER(COALESCE(ct.comment, '')) NOT LIKE '%VOID%'
+                  AND posted.receipt IS NULL
+                ORDER BY ct.createdon ASC, ct.id ASC";
+        $unposted = $this->db->query($sql)->result();
+
+        foreach ($unposted as $ct) {
+            $post = $this->post_contribution_bb_receipt_to_gl($ct->receipt);
+            if (!empty($post['success']) && $this->is_contribution_receipt_posted_to_gl($ct->receipt)) {
+                $result['posted']++;
+                $cbu = $this->get_cbu_capital_account();
+                $coa = $cbu ? $cbu->account : 'UNKNOWN';
+                if (!isset($result['coa_totals'][$coa])) {
+                    $result['coa_totals'][$coa] = 0;
+                }
+                $is_dr = (strtoupper(trim($ct->trans_type)) === 'DR');
+                $result['coa_totals'][$coa] += $is_dr ? -floatval($ct->amount) : floatval($ct->amount);
+            } else {
+                $result['failed']++;
+                $result['errors'][] = 'Receipt ' . $ct->receipt . ': ' . (isset($post['message']) ? $post['message'] : 'post failed');
+            }
+        }
+
+        return $result;
+    }
+
+    /**
+     * Members with BEGINNING BALANCE contribution txs (for list page).
+     */
+    function search_cbu_with_beginning_balance($key = null, $limit = 40, $start = 0) {
+        $pin = current_user()->PIN;
+        $pin_esc = $this->db->escape($pin);
+        $sql = "SELECT mc.PID, mc.member_id, mc.balance,
+                       m.firstname, m.middlename, m.lastname,
+                       (SELECT MAX(ct2.createdon) FROM contribution_transaction ct2
+                        WHERE ct2.PID = mc.PID AND TRIM(ct2.member_id) = TRIM(mc.member_id) AND ct2.PIN = {$pin_esc}
+                          AND (UPPER(COALESCE(ct2.comment,'')) LIKE '%BEGINNING BALANCE%'
+                               OR UPPER(COALESCE(ct2.system_comment,'')) LIKE '%BEGINNING BALANCE%')
+                       ) AS bb_date
+                FROM members_contribution mc
+                INNER JOIN contribution_transaction ct
+                    ON ct.PID = mc.PID AND TRIM(ct.member_id) = TRIM(mc.member_id) AND ct.PIN = {$pin_esc}
+                    AND (UPPER(COALESCE(ct.comment,'')) LIKE '%BEGINNING BALANCE%'
+                         OR UPPER(COALESCE(ct.system_comment,'')) LIKE '%BEGINNING BALANCE%')
+                LEFT JOIN members m ON m.PID = mc.PID AND m.PIN = {$pin_esc}
+                WHERE (mc.PIN = {$pin_esc} OR mc.PIN = 0 OR mc.PIN IS NULL)";
+        if (!is_null($key) && $key !== '') {
+            $key_esc = $this->db->escape_like_str($key);
+            $sql .= " AND (mc.member_id LIKE '%{$key_esc}%' OR mc.PID LIKE '%{$key_esc}%'
+                        OR m.firstname LIKE '%{$key_esc}%' OR m.lastname LIKE '%{$key_esc}%')";
+        }
+        $sql .= " GROUP BY mc.PID, mc.member_id, mc.balance, m.firstname, m.middlename, m.lastname
+                  ORDER BY mc.member_id ASC
+                  LIMIT " . intval($start) . ", " . intval($limit);
+        return $this->db->query($sql)->result();
+    }
+
+    function count_cbu_with_beginning_balance($key = null) {
+        $pin = current_user()->PIN;
+        $pin_esc = $this->db->escape($pin);
+        $sql = "SELECT COUNT(DISTINCT CONCAT(mc.PID, '|', mc.member_id)) AS cnt
+                FROM members_contribution mc
+                INNER JOIN contribution_transaction ct
+                    ON ct.PID = mc.PID AND TRIM(ct.member_id) = TRIM(mc.member_id) AND ct.PIN = {$pin_esc}
+                    AND (UPPER(COALESCE(ct.comment,'')) LIKE '%BEGINNING BALANCE%'
+                         OR UPPER(COALESCE(ct.system_comment,'')) LIKE '%BEGINNING BALANCE%')
+                LEFT JOIN members m ON m.PID = mc.PID AND m.PIN = {$pin_esc}
+                WHERE (mc.PIN = {$pin_esc} OR mc.PIN = 0 OR mc.PIN IS NULL)";
+        if (!is_null($key) && $key !== '') {
+            $key_esc = $this->db->escape_like_str($key);
+            $sql .= " AND (mc.member_id LIKE '%{$key_esc}%' OR mc.PID LIKE '%{$key_esc}%'
+                        OR m.firstname LIKE '%{$key_esc}%' OR m.lastname LIKE '%{$key_esc}%')";
+        }
+        $row = $this->db->query($sql)->row();
+        return $row ? intval($row->cnt) : 0;
     }
     
     function total_cbu_balance() {
@@ -1075,6 +1687,32 @@ class Contribution_Model extends CI_Model {
         $this->db->where('receipt', $receipt);
         $this->db->where('PIN', $pin);
         $this->db->delete('contribution_transaction');
+
+        // Deleting a BEGINNING BALANCE CR must clear the setting Posted flag
+        // (otherwise Masterfile stays Posted Yes with Balance 0.00).
+        $comment_u = strtoupper(trim(isset($transaction->comment) ? $transaction->comment : ''));
+        $system_u = strtoupper(trim(isset($transaction->system_comment) ? $transaction->system_comment : ''));
+        $is_bb_cr = ($trans_type === 'CR'
+            && (strpos($comment_u, 'BEGINNING BALANCE') !== FALSE || strpos($system_u, 'BEGINNING BALANCE') !== FALSE)
+            && strpos($comment_u, 'VOID') === FALSE
+            && strpos($system_u, 'VOID') === FALSE);
+        if ($is_bb_cr) {
+            $this->db->where('PID', $pid);
+            $this->db->where('member_id', $member_id);
+            $this->db->where('PIN', $pin);
+            $this->db->where('posted', 1);
+            $setting = $this->db->get('contribution_settings')->row();
+            if ($setting) {
+                $this->post_to_gl($setting->id, 0);
+                $this->load->model('finance_model');
+                $this->finance_model->void_gl_lines_with_reversal(
+                    'contribution_settings',
+                    $setting->id,
+                    'CBU BB transaction deleted',
+                    array('use_source_date' => true)
+                );
+            }
+        }
         
         // Complete transaction
         $this->db->trans_complete();

@@ -653,6 +653,13 @@ $clear_filter_url = site_url(current_lang() . '/loan/loan_viewlist?clear=1');
                                                 'class="btn btn-success btn-xs" target="_blank" title="' . htmlspecialchars(lang('loan_forms'), ENT_QUOTES, 'UTF-8') . '"'
                                             );
                                             $lifecycle_code = isset($value->lifecycle_code) ? (string) $value->lifecycle_code : '';
+                                            if ($lifecycle_code === 'released_unposted') {
+                                                echo anchor(
+                                                    current_lang() . '/cash_receipt/loan_restructure/' . encode_id($value->LID),
+                                                    ' <i class="fa fa-file-text-o"></i> ' . lang('loan_restructure_issue_link'),
+                                                    'class="btn btn-success btn-xs" title="' . htmlspecialchars(lang('loan_restructure_issue_link'), ENT_QUOTES, 'UTF-8') . '"'
+                                                );
+                                            }
                                             if (has_role(5, 'void_transaction') && in_array($lifecycle_code, array('pending_release', 'released_unposted'), true)) {
                                                 $cancel_url = site_url(current_lang() . '/loan/view_indetail/' . encode_id($value->LID) . '#loan-cancel-panel');
                                                 echo '<a href="' . htmlspecialchars($cancel_url, ENT_QUOTES, 'UTF-8') . '" class="btn btn-danger btn-xs" title="' . htmlspecialchars(lang('loan_cancel'), ENT_QUOTES, 'UTF-8') . '"><i class="fa fa-ban"></i> ' . lang('loan_cancel') . '</a>';

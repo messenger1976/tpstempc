@@ -327,6 +327,12 @@ class Finance_Model extends CI_Model {
         if (!empty($entry->reference_type) && $entry->reference_type === 'cash_receipt' && !empty($entry->reference_id) && empty($entry->voids_entryid)) {
             $this->load->model('cash_receipt_model');
             $this->cash_receipt_model->ensure_received_from_columns();
+            $pre_receipt = $this->cash_receipt_model->get_cash_receipt((int) $entry->reference_id);
+            $pre_type = ($pre_receipt && !empty($pre_receipt->received_from_type)) ? strtolower(trim((string) $pre_receipt->received_from_type)) : '';
+            if ($pre_type === 'loan_restructure') {
+                $this->load->model('loan_model');
+                $this->loan_model->ensure_release_workflow_columns();
+            }
         }
         $entry_date = isset($entry->entry_date) ? $entry->entry_date : date('Y-m-d');
         if (function_exists('gl_reject_closed_date')) {
@@ -396,12 +402,22 @@ class Finance_Model extends CI_Model {
         }
         if (!empty($entry->reference_type) && $entry->reference_type === 'cash_receipt' && !empty($entry->reference_id) && empty($entry->voids_entryid)) {
             $this->load->model('loan_model');
-            $finalize = $this->loan_model->finalize_loan_repayment_by_cash_receipt((int) $entry->reference_id, $journal_entry_id, $entry_date);
+            $this->load->model('cash_receipt_model');
+            $posted_receipt = $this->cash_receipt_model->get_cash_receipt((int) $entry->reference_id);
+            $posted_type = ($posted_receipt && !empty($posted_receipt->received_from_type))
+                ? strtolower(trim((string) $posted_receipt->received_from_type)) : '';
+            if ($posted_type === 'loan_restructure') {
+                $finalize = $this->loan_model->finalize_release_payout_by_cash_receipt((int) $entry->reference_id, $journal_entry_id, $entry_date);
+            } else {
+                $finalize = $this->loan_model->finalize_loan_repayment_by_cash_receipt((int) $entry->reference_id, $journal_entry_id, $entry_date);
+            }
             if (is_array($finalize) && empty($finalize['success'])) {
                 $this->last_post_error = !empty($finalize['message'])
                     ? $finalize['message']
-                    : 'Failed to apply linked loan repayment after GL posting.';
-                log_message('error', 'post_journal_entry_to_general_ledger: finalize_loan_repayment failed for cash_receipt ' . (int) $entry->reference_id . ' — ' . $this->last_post_error);
+                    : ($posted_type === 'loan_restructure'
+                        ? 'Failed to finalize the loan restructuring after GL posting.'
+                        : 'Failed to apply linked loan repayment after GL posting.');
+                log_message('error', 'post_journal_entry_to_general_ledger: finalize failed for cash_receipt ' . (int) $entry->reference_id . ' — ' . $this->last_post_error);
                 $this->db->trans_rollback();
                 $this->void_journal_posting_to_gl($journal_entry_id, 'journal_entry');
                 return false;
@@ -1817,6 +1833,18 @@ class Finance_Model extends CI_Model {
                     }
                 }
                 $this->cash_receipt_model->clear_loan_repayment_applied((int) $cr->id);
+            }
+            if ($cr && $cr_type === 'loan_restructure') {
+                $undone = $this->loan_model->void_restructure_for_cash_receipt(
+                    (int) $cr->id,
+                    $reason !== '' ? $reason : 'Void loan restructuring receipt'
+                );
+                if (empty($undone['success'])) {
+                    return array(
+                        'success' => false,
+                        'message' => !empty($undone['message']) ? $undone['message'] : 'Failed to reopen the restructured loans.',
+                    );
+                }
             }
         }
 

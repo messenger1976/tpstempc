@@ -42,6 +42,12 @@
             margin: 20px 0;
             text-decoration: underline;
         }
+        .receipt-kicker {
+            text-align: center;
+            font-size: 16px;
+            font-weight: bold;
+            margin: 16px 0 0;
+        }
         .receipt-info {
             margin: 20px 0;
         }
@@ -125,6 +131,9 @@
             <?php endif; ?>
         </div>
 
+        <?php if (!empty($receipt->received_from_type) && $receipt->received_from_type === 'loan_restructure') { ?>
+        <div class="receipt-kicker">Entry Restructuring of Loans</div>
+        <?php } ?>
         <!-- Receipt Title -->
         <div class="receipt-title">CASH RECEIPT</div>
 

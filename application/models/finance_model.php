@@ -453,11 +453,20 @@ class Finance_Model extends CI_Model {
         if ($pm_config && !empty($pm_config->gl_account_code)) {
             $acct = $this->db->query('SELECT account FROM account_chart WHERE account = ? AND PIN = ? LIMIT 1', array($pm_config->gl_account_code, $pin))->row();
             if ($acct) {
-                return $acct->account;
+                return $this->sanitize_posting_cash_account($acct->account, $pin);
             }
         }
+        // Prefer posting Cash on Hand; never parent group 11100
+        $fallback = $this->get_default_cash_on_hand_account($pin);
+        if ($fallback) {
+            return $fallback;
+        }
         $acct = $this->db->query(
-            'SELECT account FROM account_chart WHERE PIN = ? AND account_type IN (1, 10000) AND (name LIKE ? OR name LIKE ?) LIMIT 1',
+            "SELECT account FROM account_chart
+             WHERE PIN = ? AND account_type IN (1, 10000)
+               AND (name LIKE ? OR name LIKE ?)
+               AND account <> '11100'
+             ORDER BY account ASC LIMIT 1",
             array($pin, '%Cash%', '%Bank%')
         )->row();
         return $acct ? $acct->account : null;
@@ -3070,160 +3079,143 @@ $pin=current_user()->PIN;
     }
 
     /**
-     * Get cash/bank account or adjustment account based on payment method for savings transactions
-     * 
+     * Default posting cash COA when paymethod is missing / unmapped.
+     * 11100 is a group header and must never be used for postings.
+     *
+     * @param int|null $pin
+     * @return string|null
+     */
+    private function get_default_cash_on_hand_account($pin = null) {
+        if ($pin === null) {
+            $pin = current_user()->PIN;
+        }
+        $acct = $this->db->query(
+            'SELECT account FROM account_chart WHERE PIN = ? AND account = ? LIMIT 1',
+            array($pin, '11110')
+        )->row();
+        return $acct ? (string) $acct->account : null;
+    }
+
+    /**
+     * Reject parent/group cash header 11100; otherwise return the account code.
+     *
+     * @param string|int|null $account
+     * @param int|null $pin
+     * @return string|null
+     */
+    private function sanitize_posting_cash_account($account, $pin = null) {
+        if ($account === null || $account === '') {
+            return $this->get_default_cash_on_hand_account($pin);
+        }
+        $code = (string) $account;
+        if ($code === '11100') {
+            log_message('warning', 'Rejected parent cash COA 11100 for posting; using 11110 fallback.');
+            return $this->get_default_cash_on_hand_account($pin);
+        }
+        return $code;
+    }
+
+    /**
+     * Resolve cash/bank posting COA for savings GL from payment method.
+     * Priority: 1) paymentmenthod.gl_account_code, 2) ADJUSTMENT equity lookup,
+     * 3) OTHER suspense lookup, 4) fallback 11110 Cash on Hand.
+     * Never posts to parent 11100 (group total only).
+     *
      * @param string $payment_method Payment method (Cash, CHEQUE, Bank Transfer, ADJUSTMENT, etc.)
      * @return string|null Account code or null if not found
      */
     private function get_cash_account_for_savings($payment_method) {
         $pin = current_user()->PIN;
-        $payment_method_upper = strtoupper(trim($payment_method));
-        
-        // For ADJUSTMENT (beginning balances), use an adjustment/equity account instead of cash
-        // Also handles combinations like "OTHER - ADJUSTMENT" or "OTHERS - ADJUSTMENT"
-        if (strpos($payment_method_upper, 'ADJUSTMENT') !== FALSE) {
-            // Try to find an adjustment account or opening balance equity account
-            $this->db->where('PIN', $pin);
-            
-            // Search for adjustment-related accounts (Equity or Asset type for adjustments)
+        $payment_method = trim((string) $payment_method);
+        $payment_method_upper = strtoupper($payment_method);
+
+        // 1) Configured GL from paymentmenthod (same source as cash receipt)
+        if ($payment_method !== '') {
+            $this->load->model('payment_method_config_model');
+            $pm_config = $this->payment_method_config_model->get_account_for_payment_method($payment_method, $pin);
+            if ($pm_config && !empty($pm_config->gl_account_code)) {
+                $acct = $this->db->query(
+                    'SELECT account FROM account_chart WHERE account = ? AND PIN = ? LIMIT 1',
+                    array(trim($pm_config->gl_account_code), $pin)
+                )->row();
+                if ($acct) {
+                    return $this->sanitize_posting_cash_account($acct->account, $pin);
+                }
+            }
+        }
+
+        // 2) ADJUSTMENT: prefer equity / opening-balance style COA; else 11110
+        if ($payment_method_upper !== '' && strpos($payment_method_upper, 'ADJUSTMENT') !== FALSE) {
             $adjustment_names = array('Adjustment', 'Opening Balance', 'Beginning Balance', 'Equity', 'Retained Earnings');
-            $where_clause = "(";
+            $where_clause = '(';
             foreach ($adjustment_names as $index => $name) {
                 if ($index > 0) {
-                    $where_clause .= " OR ";
+                    $where_clause .= ' OR ';
                 }
                 $escaped_name = $this->db->escape_like_str($name);
                 $where_clause .= "name LIKE '%" . $escaped_name . "%'";
             }
-            $where_clause .= ")";
-            
+            $where_clause .= ')';
+
+            $this->db->where('PIN', $pin);
             $this->db->where($where_clause, NULL, FALSE);
-            // Equity accounts (type 30 or 40) or Adjustment asset accounts
-            $this->db->where_in('account_type', array(30, 40, 1));
+            $this->db->where_in('account_type', array(30, 40, 1, 30000, 40000));
             $this->db->order_by('account', 'ASC');
             $this->db->limit(1);
-            
             $account = $this->db->get('account_chart')->row();
-            
+
             if (!$account) {
-                // Fallback: try to find any equity account
                 $this->db->where('PIN', $pin);
-                $this->db->where_in('account_type', array(30, 40)); // Equity accounts
+                $this->db->where_in('account_type', array(30, 40, 30000, 40000));
                 $this->db->order_by('account', 'ASC');
                 $this->db->limit(1);
                 $account = $this->db->get('account_chart')->row();
             }
-            
-            if (!$account) {
-                log_message('warning', 'No adjustment/equity account found for ADJUSTMENT payment method. Using cash account fallback.');
-                // Ultimate fallback: use cash account
-                $this->db->where('PIN', $pin);
-                $escaped = $this->db->escape_like_str('Cash');
-                $this->db->where("(name LIKE '%" . $escaped . "%' OR description LIKE '%" . $escaped . "%')", NULL, FALSE);
-                $this->db->where_in('account_type', array(1, 10000)); // Asset: Cash account
-                $this->db->order_by('account', 'ASC');
-                $this->db->limit(1);
-                $account = $this->db->get('account_chart')->row();
-                
-                if (!$account) {
-                    log_message('error', 'No cash account found as fallback for ADJUSTMENT payment method');
-                    return null;
-                }
+
+            if ($account && (string) $account->account !== '11100') {
+                log_message('debug', 'Using adjustment account: ' . $account->account . ' for ADJUSTMENT payment method');
+                return (string) $account->account;
             }
-            
-            log_message('debug', 'Using adjustment account: ' . $account->account . ' (' . $account->name . ') for ADJUSTMENT payment method');
-            return $account->account;
+
+            log_message('warning', 'No adjustment/equity account found for ADJUSTMENT. Falling back to 11110.');
+            return $this->get_default_cash_on_hand_account($pin);
         }
-        
-        // For OTHER payment method, use a miscellaneous/suspense account
-        // Also handles combinations like "OTHERS - ADJUSTMENT" or "OTHER SOURCES"
-        if (strpos($payment_method_upper, 'OTHER') !== FALSE) {
-            // Try to find Suspense, Miscellaneous, or Other account
-            $this->db->where('PIN', $pin);
-            
-            // Search for other-related accounts (Suspense, Miscellaneous, etc.)
+
+        // 3) OTHER: try suspense/misc; else 11110
+        if ($payment_method_upper !== '' && strpos($payment_method_upper, 'OTHER') !== FALSE) {
             $other_account_names = array('Suspense', 'Miscellaneous', 'Other', 'Pending Transactions', 'Clearing');
-            $where_clause = "(";
+            $where_clause = '(';
             foreach ($other_account_names as $index => $name) {
                 if ($index > 0) {
-                    $where_clause .= " OR ";
+                    $where_clause .= ' OR ';
                 }
                 $escaped_name = $this->db->escape_like_str($name);
                 $where_clause .= "name LIKE '%" . $escaped_name . "%'";
             }
-            $where_clause .= ")";
-            
+            $where_clause .= ')';
+
+            $this->db->where('PIN', $pin);
             $this->db->where($where_clause, NULL, FALSE);
-            // Asset accounts (type 1 or 10000) or Liability (2, 20000) for suspense accounts
             $this->db->where_in('account_type', array(1, 2, 10000, 20000));
             $this->db->order_by('account', 'ASC');
             $this->db->limit(1);
-            
             $account = $this->db->get('account_chart')->row();
-            
-            if ($account) {
-                log_message('info', 'Using OTHER payment method account: ' . $account->account . ' (' . $account->name . ')');
-                return $account->account;
+
+            if ($account && (string) $account->account !== '11100') {
+                log_message('info', 'Using OTHER payment method account: ' . $account->account);
+                return (string) $account->account;
             }
-            
-            // Fallback: use Cash account for OTHER if no Suspense/Miscellaneous account found
-            log_message('warning', 'No Suspense/Miscellaneous account found for OTHER payment method. Falling back to Cash account.');
-            $account_name = 'Cash';
-        } else {
-            // Map payment methods to account names (case-insensitive matching) for cash transactions
-            $account_mapping = array(
-                'CASH' => 'Cash',
-                'CHEQUE' => 'Bank',
-                'BANK TRANSFER' => 'Bank',
-                'BANK' => 'Bank',
-                'MOBILE MONEY' => 'Mobile Money',
-                'MOBILE' => 'Mobile Money',
-                'MPESA' => 'Mobile Money',
-                'AIRTEL MONEY' => 'Mobile Money',
-                'TIGO PESA' => 'Mobile Money'
-            );
-            
-            $account_name = 'Cash'; // Default
-            foreach ($account_mapping as $key => $value) {
-                if (strpos($payment_method_upper, $key) !== FALSE) {
-                    $account_name = $value;
-                    break;
-                }
-            }
+
+            log_message('warning', 'No Suspense/Miscellaneous account for OTHER. Falling back to 11110.');
+            return $this->get_default_cash_on_hand_account($pin);
         }
-        
-        // Find the account - check for asset type 1 or 10000 (Asset accounts)
-        // Build WHERE clause manually for compatibility with older CodeIgniter versions
-        $this->db->where('PIN', $pin);
-        
-        // Build the OR conditions manually with proper escaping
-        $escaped_account_name = $this->db->escape_like_str($account_name);
-        $where_clause = "(name LIKE '%" . $escaped_account_name . "%'";
-        
-        // Also try to find accounts starting with 10 (Asset accounts in chart of accounts)
-        // Note: escape() adds quotes, so we use it directly
-        if ($account_name == 'Cash') {
-            $where_clause .= " OR account = " . $this->db->escape('1010001'); // Default cash account
-            $where_clause .= " OR account LIKE " . $this->db->escape('10100%'); // Cash accounts typically start with 10100
-        } elseif ($account_name == 'Bank') {
-            $where_clause .= " OR account = " . $this->db->escape('1010003'); // Default bank account
-            $where_clause .= " OR account LIKE " . $this->db->escape('10100%'); // Bank accounts typically start with 10100
+
+        // 4) Missing / unmapped paymethod → Cash on Hand (never parent 11100)
+        $fallback = $this->get_default_cash_on_hand_account($pin);
+        if (!$fallback) {
+            log_message('error', 'Default cash on hand 11110 not found for payment method: ' . $payment_method);
         }
-        
-        $where_clause .= ")";
-        $this->db->where($where_clause, NULL, FALSE);
-        $this->db->where_in('account_type', array(1, 10000)); // Asset type
-        $this->db->order_by('account', 'ASC');
-        $this->db->limit(1);
-        
-        $account = $this->db->get('account_chart')->row();
-        
-        if (!$account) {
-            log_message('error', 'No cash/bank account found for payment method: ' . $payment_method . ', searched for: ' . $account_name);
-            return null;
-        }
-        
-        return $account->account;
+        return $fallback;
     }
 
     /**

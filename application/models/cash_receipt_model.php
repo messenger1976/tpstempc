@@ -1090,6 +1090,22 @@ class Cash_receipt_model extends CI_Model {
             $payment_method = 'Cash';
         }
 
+        $resolve = function ($account) use ($pin) {
+            if ($account === null || $account === '') {
+                return null;
+            }
+            $code = (string) $account;
+            // 11100 is a group/header COA — never post to it
+            if ($code === '11100') {
+                $fallback = $this->db->query(
+                    'SELECT account FROM account_chart WHERE PIN = ? AND account = ? LIMIT 1',
+                    array($pin, '11110')
+                )->row();
+                return $fallback ? $fallback->account : null;
+            }
+            return $account;
+        };
+
         // 1) Check paymentmenthod table for configured GL account
         $pm_config = $this->payment_method_config_model->get_account_for_payment_method($payment_method);
         if ($pm_config && !empty($pm_config->gl_account_code)) {
@@ -1098,13 +1114,20 @@ class Cash_receipt_model extends CI_Model {
                 array($pm_config->gl_account_code, $pin)
             )->row();
             if ($acct) {
-                return $acct->account;
+                $resolved = $resolve($acct->account);
+                if ($resolved) {
+                    return $resolved;
+                }
             }
         }
 
-        // 2) Try account_chart by payment method name (LIKE)
+        // 2) Try account_chart by payment method name (LIKE), skip parent 11100
         $acct = $this->db->query(
-            'SELECT account FROM account_chart WHERE PIN = ? AND name LIKE ? AND account_type IN (1, 10000) LIMIT 1',
+            "SELECT account FROM account_chart
+             WHERE PIN = ? AND name LIKE ? AND account_type IN (1, 10000)
+               AND account <> '11100'
+             ORDER BY CASE WHEN account = '11110' THEN 0 ELSE 1 END, account ASC
+             LIMIT 1",
             array($pin, '%' . $this->db->escape_like_str($payment_method) . '%')
         )->row();
         if ($acct) {
@@ -1121,16 +1144,32 @@ class Cash_receipt_model extends CI_Model {
         );
         $search_name = isset($mapping[$payment_method]) ? $mapping[$payment_method] : 'Cash';
         $acct = $this->db->query(
-            'SELECT account FROM account_chart WHERE PIN = ? AND name LIKE ? AND account_type IN (1, 10000) LIMIT 1',
+            "SELECT account FROM account_chart
+             WHERE PIN = ? AND name LIKE ? AND account_type IN (1, 10000)
+               AND account <> '11100'
+             ORDER BY CASE WHEN account = '11110' THEN 0 ELSE 1 END, account ASC
+             LIMIT 1",
             array($pin, '%' . $this->db->escape_like_str($search_name) . '%')
         )->row();
         if ($acct) {
             return $acct->account;
         }
 
-        // 4) Generic Cash or Bank asset account
+        // 4) Prefer Cash on Hand 11110, then other Cash/Bank assets (never 11100)
         $acct = $this->db->query(
-            'SELECT account FROM account_chart WHERE PIN = ? AND account_type IN (1, 10000) AND (name LIKE ? OR name LIKE ?) LIMIT 1',
+            "SELECT account FROM account_chart
+             WHERE PIN = ? AND account = '11110' LIMIT 1",
+            array($pin)
+        )->row();
+        if ($acct) {
+            return $acct->account;
+        }
+        $acct = $this->db->query(
+            "SELECT account FROM account_chart
+             WHERE PIN = ? AND account_type IN (1, 10000)
+               AND (name LIKE ? OR name LIKE ?)
+               AND account <> '11100'
+             ORDER BY account ASC LIMIT 1",
             array($pin, '%Cash%', '%Bank%')
         )->row();
         if ($acct) {

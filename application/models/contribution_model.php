@@ -928,6 +928,14 @@ class Contribution_Model extends CI_Model {
                 array($pm_config->gl_account_code, $pin)
             )->row();
             if ($acct) {
+                // 11100 is group/header only — fall back to Cash on Hand
+                if ((string) $acct->account === '11100') {
+                    $fallback = $this->db->query(
+                        'SELECT account FROM account_chart WHERE PIN = ? AND account = ? LIMIT 1',
+                        array($pin, '11110')
+                    )->row();
+                    return $fallback ? $fallback->account : null;
+                }
                 return $acct->account;
             }
         }
@@ -939,6 +947,7 @@ class Contribution_Model extends CI_Model {
                  WHERE PIN = ?
                    AND (name LIKE '%Opening Balance%' OR name LIKE '%Beginning Balance%' OR name LIKE '%Adjustment%' OR name LIKE '%Equity%')
                    AND (account_type IN (30, 40, 30000, 40000) OR account_type BETWEEN 30000 AND 39999)
+                   AND account <> '11100'
                  ORDER BY account ASC LIMIT 1",
                 array($pin)
             )->row();
@@ -947,11 +956,20 @@ class Contribution_Model extends CI_Model {
             }
         }
 
+        // Prefer 11110 Cash on Hand; never parent 11100
+        $acct = $this->db->query(
+            'SELECT account FROM account_chart WHERE PIN = ? AND account = ? LIMIT 1',
+            array($pin, '11110')
+        )->row();
+        if ($acct) {
+            return $acct->account;
+        }
         $acct = $this->db->query(
             "SELECT account FROM account_chart
              WHERE PIN = ?
                AND account_type IN (1, 10000)
                AND (name LIKE '%Cash%' OR name LIKE '%Bank%')
+               AND account <> '11100'
              ORDER BY account ASC LIMIT 1",
             array($pin)
         )->row();

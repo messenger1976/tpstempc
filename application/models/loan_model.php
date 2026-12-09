@@ -909,13 +909,26 @@ class Loan_Model extends CI_Model {
     }
 
     /**
+     * Ensure loan_disbursement_gl_items.savings_account exists (member SL link).
+     */
+    function ensure_disbursement_gl_savings_column() {
+        if (!$this->db->table_exists('loan_disbursement_gl_items')) {
+            return;
+        }
+        if (!$this->db->query("SHOW COLUMNS FROM loan_disbursement_gl_items LIKE 'savings_account'")->row()) {
+            $this->db->query("ALTER TABLE loan_disbursement_gl_items ADD COLUMN savings_account VARCHAR(50) NULL DEFAULT NULL AFTER description");
+        }
+    }
+
+    /**
      * Save loan disbursement GL line items (for new disbursement entry UI).
-     * $line_items = array of array('account' => ..., 'debit' => ..., 'credit' => ..., 'description' => ...)
+     * $line_items = array of array('account' => ..., 'debit' => ..., 'credit' => ..., 'description' => ..., 'savings_account' => ...)
      */
     function save_disbursement_gl_items($LID, $pin, $line_items) {
         if (!$this->db->table_exists('loan_disbursement_gl_items')) {
             return true;
         }
+        $this->ensure_disbursement_gl_savings_column();
         $this->db->delete('loan_disbursement_gl_items', array('LID' => $LID, 'PIN' => $pin));
         foreach ($line_items as $item) {
             $debit = isset($item['debit']) ? floatval($item['debit']) : 0;
@@ -923,14 +936,18 @@ class Loan_Model extends CI_Model {
             if (empty($item['account']) || ($debit <= 0 && $credit <= 0)) {
                 continue;
             }
-            $this->db->insert('loan_disbursement_gl_items', array(
+            $row = array(
                 'LID' => $LID,
                 'PIN' => $pin,
                 'account' => $item['account'],
                 'debit' => $debit,
                 'credit' => $credit,
                 'description' => isset($item['description']) ? $item['description'] : null,
-            ));
+            );
+            if ($this->db->query("SHOW COLUMNS FROM loan_disbursement_gl_items LIKE 'savings_account'")->row()) {
+                $row['savings_account'] = !empty($item['savings_account']) ? trim((string) $item['savings_account']) : null;
+            }
+            $this->db->insert('loan_disbursement_gl_items', $row);
         }
         return true;
     }
@@ -1924,7 +1941,19 @@ class Loan_Model extends CI_Model {
         $pin = current_user()->PIN;
         $this->ensure_release_workflow_columns();
         $existing = $this->get_pending_release($LID, $pin);
+        $keep_cash_receipt_id = null;
+        $keep_release_status = 'pending';
         if ($existing) {
+            // Keep an unposted restructuring OR link so worksheet edits can sync
+            // into the same cash receipt instead of orphaning it.
+            if (!empty($existing->cash_receipt_id) && empty($existing->cash_disbursement_id)) {
+                $this->load->model('cash_receipt_model');
+                $cr_id = (int) $existing->cash_receipt_id;
+                if ($cr_id > 0 && !$this->cash_receipt_model->is_receipt_posted_to_gl($cr_id)) {
+                    $keep_cash_receipt_id = $cr_id;
+                    $keep_release_status = 'draft';
+                }
+            }
             // The previous worksheet's waivers are no longer part of the deal.
             // Reusing the same ref_lid would otherwise strand a pending row and
             // permanently block the payout gate in cash_disbursement.
@@ -1934,13 +1963,59 @@ class Loan_Model extends CI_Model {
             $this->db->where_in('release_status', array('pending', 'draft'));
             $this->db->delete('loan_contract_disburse');
         }
-        $row_data['release_status'] = 'pending';
+        $row_data['release_status'] = $keep_release_status;
         $row_data['cash_disbursement_id'] = null;
         $row_data['payout_journal_entry_id'] = null;
         $row_data['payout_completed_at'] = null;
+        if ($this->db->query("SHOW COLUMNS FROM loan_contract_disburse LIKE 'cash_receipt_id'")->row()) {
+            $row_data['cash_receipt_id'] = $keep_cash_receipt_id;
+        }
         $this->db->insert('loan_contract_disburse', $row_data);
         $this->save_disbursement_gl_items($LID, $pin, $line_items);
+        if ($keep_cash_receipt_id) {
+            $this->sync_restructure_cash_receipt_from_worksheet($keep_cash_receipt_id, $LID, $row_data, $line_items);
+        }
         return $this->db->affected_rows() >= 0;
+    }
+
+    /**
+     * Copy the release worksheet lines onto the linked unposted restructuring OR.
+     */
+    function sync_restructure_cash_receipt_from_worksheet($cash_receipt_id, $LID, $release_row, $line_items) {
+        $this->load->model('cash_receipt_model');
+        $this->load->helper('loan_restructure');
+        $cash_receipt_id = (int) $cash_receipt_id;
+        if ($cash_receipt_id <= 0 || $this->cash_receipt_model->is_receipt_posted_to_gl($cash_receipt_id)) {
+            return false;
+        }
+        $receipt = $this->cash_receipt_model->get_cash_receipt($cash_receipt_id);
+        if (!$receipt || (isset($receipt->received_from_type) && $receipt->received_from_type !== 'loan_restructure')) {
+            return false;
+        }
+        $stored = array();
+        foreach ((array) $line_items as $line) {
+            $debit = isset($line['debit']) ? round((float) $line['debit'], 2) : 0.0;
+            $credit = isset($line['credit']) ? round((float) $line['credit'], 2) : 0.0;
+            if ($debit <= 0.009 && $credit <= 0.009) {
+                continue;
+            }
+            $stored[] = array(
+                'account' => isset($line['account']) ? $line['account'] : '',
+                'debit' => $debit,
+                'credit' => $credit,
+                'amount' => round($debit + $credit, 2),
+                'description' => isset($line['description']) ? $line['description'] : '',
+            );
+        }
+        $receipt_data = array(
+            'receipt_date' => !empty($release_row['disbursedate']) ? $release_row['disbursedate'] : $receipt->receipt_date,
+            'payment_method' => !empty($release_row['payment_method']) ? $release_row['payment_method'] : $receipt->payment_method,
+            'loan_release_lid' => $LID,
+            'received_from_type' => 'loan_restructure',
+            'total_amount' => restructure_cash_in_from_lines($stored),
+            'updated_at' => date('Y-m-d H:i:s'),
+        );
+        return $this->cash_receipt_model->update_cash_receipt($cash_receipt_id, $receipt_data, $stored);
     }
 
     function link_pending_release_to_cash_disbursement($LID, $cash_disbursement_id) {
@@ -2665,6 +2740,7 @@ class Loan_Model extends CI_Model {
         if (!$this->db->table_exists('loan_disbursement_gl_items')) {
             return array();
         }
+        $this->ensure_disbursement_gl_savings_column();
         $this->db->where('LID', $LID);
         $this->db->where('PIN', $pin);
         $this->db->order_by('id', 'ASC');
@@ -2676,6 +2752,7 @@ class Loan_Model extends CI_Model {
                 'debit' => floatval($r->debit),
                 'credit' => floatval($r->credit),
                 'description' => $r->description,
+                'savings_account' => isset($r->savings_account) ? $r->savings_account : '',
             );
         }
         return $items;
@@ -2731,10 +2808,13 @@ class Loan_Model extends CI_Model {
     }
 
     /**
-     * Post Savings (21110) and Paid-up Share (30130) credits from disbursement
-     * accounting lines into member sub-ledgers. GL is already posted by
-     * post_loan_disbursement_to_gl — savings credit uses a system_comment that
-     * does not trigger a second GL post.
+     * Post Savings and Paid-up Share effects from disbursement accounting lines
+     * into member sub-ledgers. GL is already posted — savings uses a
+     * system_comment that does not trigger a second GL post.
+     *
+     * - Linked lines (savings_account set): debit decreases SL, credit increases SL
+     * - Legacy proceeds deduction: credit to default Savings Deposit COA without a
+     *   link still auto-credits the member's matching savings product
      *
      * @return array{success:bool,message?:string}
      */
@@ -2745,6 +2825,7 @@ class Loan_Model extends CI_Model {
 
         // Finance JE Review does not load loan_lang by default.
         $this->lang->load('loan');
+        $this->load->model('finance_model');
 
         $savings_gl = '21110';
         $share_gl = '30130';
@@ -2759,24 +2840,43 @@ class Loan_Model extends CI_Model {
             }
         }
 
-        $savings_amount = 0.0;
+        $savings_coa = array();
+        foreach ($this->finance_model->savings_coa_list() as $coa) {
+            $savings_coa[(string) $coa] = true;
+        }
+
+        $legacy_savings_credit = 0.0;
         $share_amount = 0.0;
+        $linked_savings = array();
         foreach ($line_items as $item) {
             $account = isset($item['account']) ? (string) $item['account'] : '';
+            $debit = isset($item['debit']) ? floatval($item['debit']) : 0;
             $credit = isset($item['credit']) ? floatval($item['credit']) : 0;
+            $linked = isset($item['savings_account']) ? trim((string) $item['savings_account']) : '';
+
+            if ($linked !== '' && isset($savings_coa[$account]) && ($debit > 0.009 || $credit > 0.009)) {
+                $linked_savings[] = array(
+                    'savings_account' => $linked,
+                    'gl_account' => $account,
+                    'debit' => $debit,
+                    'credit' => $credit,
+                );
+                continue;
+            }
+
             if ($credit <= 0.009) {
                 continue;
             }
             if ($account === $savings_gl) {
-                $savings_amount += $credit;
+                $legacy_savings_credit += $credit;
             } elseif ($account === $share_gl) {
                 $share_amount += $credit;
             }
         }
-        $savings_amount = round($savings_amount, 2);
+        $legacy_savings_credit = round($legacy_savings_credit, 2);
         $share_amount = round($share_amount, 2);
 
-        if ($savings_amount <= 0.009 && $share_amount <= 0.009) {
+        if ($legacy_savings_credit <= 0.009 && $share_amount <= 0.009 && empty($linked_savings)) {
             return array('success' => true);
         }
 
@@ -2785,9 +2885,27 @@ class Loan_Model extends CI_Model {
         $paymethod = $paymethod !== '' && $paymethod !== null ? $paymethod : 'Cash';
         $comment = 'Loan Disbursement ' . $LID;
 
-        if ($savings_amount > 0.009) {
+        foreach ($linked_savings as $linked_line) {
             $savings_result = $this->_post_disbursement_savings_subledger(
-                $pid, $member_id, $savings_gl, $savings_amount, $paymethod, $comment, $disburse_date, $LID
+                $pid,
+                $member_id,
+                $linked_line['gl_account'],
+                round(max($linked_line['debit'], $linked_line['credit']), 2),
+                $paymethod,
+                $comment,
+                $disburse_date,
+                $LID,
+                $linked_line['savings_account'],
+                $linked_line['debit'] > 0.009 ? 'debit' : 'credit'
+            );
+            if (empty($savings_result['success'])) {
+                return $savings_result;
+            }
+        }
+
+        if ($legacy_savings_credit > 0.009) {
+            $savings_result = $this->_post_disbursement_savings_subledger(
+                $pid, $member_id, $savings_gl, $legacy_savings_credit, $paymethod, $comment, $disburse_date, $LID
             );
             if (empty($savings_result['success'])) {
                 return $savings_result;
@@ -2818,60 +2936,117 @@ class Loan_Model extends CI_Model {
     }
 
     /**
-     * Credit member savings balance/transaction without posting GL again.
+     * Update member savings balance/transaction without posting GL again.
+     *
+     * @param string $explicit_savings_account members_account.account when linked on the worksheet
+     * @param string $direction credit|debit
      */
-    function _post_disbursement_savings_subledger($pid, $member_id, $gl_account, $amount, $paymethod, $comment, $disburse_date, $LID) {
+    function _post_disbursement_savings_subledger($pid, $member_id, $gl_account, $amount, $paymethod, $comment, $disburse_date, $LID, $explicit_savings_account = '', $direction = 'credit') {
         $this->lang->load('loan');
-        $pin = current_user()->PIN;
-        $this->db->where('PIN', $pin);
-        $this->db->where('account_setup', $gl_account);
-        $this->db->order_by('id', 'ASC');
-        $account_type = $this->db->get('saving_account_type')->row();
-        if (!$account_type || empty($account_type->account)) {
-            return array(
-                'success' => false,
-                'message' => $this->_loan_lang_message(
-                    'loan_disburse_savings_type_missing',
-                    'No savings product is mapped to GL account %s. Map a savings account type (account_setup) before releasing with a Savings deduction.',
-                    array($gl_account)
-                ),
-            );
-        }
-
         $this->load->model('finance_model');
-        $member_account = $this->finance_model->saving_account_balance_by_member($pid, $member_id, $account_type->account);
-        if (!$member_account || empty($member_account->account)) {
-            return array(
-                'success' => false,
-                'message' => $this->_loan_lang_message(
-                    'loan_disburse_savings_account_missing',
-                    'This member has no savings account for the Savings Deposit product. Open a savings account first, then post the payout.'
-                ),
-            );
+        $amount = round((float) $amount, 2);
+        $direction = strtolower(trim((string) $direction)) === 'debit' ? 'debit' : 'credit';
+        $explicit_savings_account = trim((string) $explicit_savings_account);
+
+        $member_account = null;
+        if ($explicit_savings_account !== '') {
+            $member_account = $this->finance_model->saving_account_balance($explicit_savings_account);
+            if (!$member_account || empty($member_account->account)) {
+                return array(
+                    'success' => false,
+                    'message' => $this->_loan_lang_message(
+                        'loan_disburse_savings_link_missing',
+                        'The linked savings account was not found. Pick the member savings account on the release worksheet.'
+                    ),
+                );
+            }
+            if ((string) $member_account->RFID !== (string) $pid
+                    && (string) $member_account->member_id !== (string) $member_id) {
+                return array(
+                    'success' => false,
+                    'message' => $this->_loan_lang_message(
+                        'loan_disburse_savings_link_member',
+                        'The linked savings account does not belong to this loan member.'
+                    ),
+                );
+            }
+        } else {
+            $pin = current_user()->PIN;
+            $this->db->where('PIN', $pin);
+            $this->db->where('account_setup', $gl_account);
+            $this->db->order_by('id', 'ASC');
+            $account_type = $this->db->get('saving_account_type')->row();
+            if (!$account_type || empty($account_type->account)) {
+                return array(
+                    'success' => false,
+                    'message' => $this->_loan_lang_message(
+                        'loan_disburse_savings_type_missing',
+                        'No savings product is mapped to GL account %s. Map a savings account type (account_setup) before releasing with a Savings deduction.',
+                        array($gl_account)
+                    ),
+                );
+            }
+            $member_account = $this->finance_model->saving_account_balance_by_member($pid, $member_id, $account_type->account);
+            if (!$member_account || empty($member_account->account)) {
+                return array(
+                    'success' => false,
+                    'message' => $this->_loan_lang_message(
+                        'loan_disburse_savings_account_missing',
+                        'This member has no savings account for the Savings Deposit product. Open a savings account first, then post the payout.'
+                    ),
+                );
+            }
         }
 
-        // System comment must NOT match NORMAL DEPOSIT / INTEREST / etc. or GL would double-post.
-        $receipt = $this->finance_model->credit(
-            $member_account->account,
-            $amount,
-            $paymethod,
-            $comment,
-            '',
-            '',
-            $pid,
-            'LOAN DISBURSEMENT DEDUCTION',
-            0,
-            $disburse_date,
-            $LID
-        );
-        if (!$receipt) {
-            return array(
-                'success' => false,
-                'message' => $this->_loan_lang_message(
-                    'loan_disburse_savings_post_fail',
-                    'Failed to credit the member savings account for the Savings Deposit deduction.'
-                ),
+        // System comment must NOT match NORMAL DEPOSIT / WITHDRAWAL or GL would double-post.
+        // Debits are allowed even when SL balance is short (migration / catch-up posting
+        // may leave the member temporarily negative; GL still posts from the CR/CD journal).
+        $system_comment = 'LOAN DISBURSEMENT DEDUCTION';
+        if ($direction === 'debit') {
+            $receipt = $this->finance_model->debit(
+                $member_account->account,
+                $amount,
+                $paymethod,
+                $comment,
+                '',
+                '',
+                $system_comment,
+                $pid,
+                $disburse_date,
+                $LID
             );
+            if (!$receipt) {
+                return array(
+                    'success' => false,
+                    'message' => $this->_loan_lang_message(
+                        'loan_disburse_savings_debit_fail',
+                        'Failed to debit the member savings account for the release worksheet line.'
+                    ),
+                );
+            }
+        } else {
+            $receipt = $this->finance_model->credit(
+                $member_account->account,
+                $amount,
+                $paymethod,
+                $comment,
+                '',
+                '',
+                $pid,
+                $system_comment,
+                0,
+                $disburse_date,
+                $LID
+            );
+            if (!$receipt) {
+                return array(
+                    'success' => false,
+                    'message' => $this->_loan_lang_message(
+                        'loan_disburse_savings_post_fail',
+                        'Failed to credit the member savings account for the Savings Deposit deduction.'
+                    ),
+                );
+            }
         }
         return array('success' => true, 'receipt' => $receipt);
     }
@@ -7699,7 +7874,7 @@ class Loan_Model extends CI_Model {
     }
 
     /**
-     * Reverse savings credits posted as loan disbursement deductions (no second GL).
+     * Reverse savings CR/DR posted from loan disbursement / restructure lines (no second GL).
      */
     function _reverse_disbursement_savings_subledgers($LID, $reason = '') {
         $pin = current_user()->PIN;
@@ -7708,7 +7883,7 @@ class Loan_Model extends CI_Model {
         $rows = $this->db->where('PIN', $pin)
             ->where('comment', $comment)
             ->where('system_comment', 'LOAN DISBURSEMENT DEDUCTION')
-            ->where('trans_type', 'CR')
+            ->where_in('trans_type', array('CR', 'DR'))
             ->order_by('id', 'ASC')
             ->get('savings_transaction')
             ->result();
@@ -7721,33 +7896,51 @@ class Loan_Model extends CI_Model {
             if (!$acct) {
                 return array(
                     'success' => false,
-                    'message' => 'Savings account for disbursement deduction not found (receipt ' . $trans->receipt . ').',
+                    'message' => 'Savings account for disbursement savings line not found (receipt ' . $trans->receipt . ').',
                 );
             }
-            if (floatval($acct->balance) + 0.009 < floatval($trans->amount)) {
-                return array(
-                    'success' => false,
-                    'message' => 'Cannot reverse Savings deduction: account balance is less than the disbursement credit of '
-                        . number_format(floatval($trans->amount), 2) . '. Adjust savings first.',
+            $trans_type = strtoupper(trim((string) $trans->trans_type));
+            $amount = floatval($trans->amount);
+            // CR deduction → reverse with DR; DR application → reverse with CR.
+            if ($trans_type === 'CR') {
+                if (floatval($acct->balance) + 0.009 < $amount) {
+                    return array(
+                        'success' => false,
+                        'message' => 'Cannot reverse Savings deduction: account balance is less than the disbursement credit of '
+                            . number_format($amount, 2) . '. Adjust savings first.',
+                    );
+                }
+                $void_receipt = $this->finance_model->debit(
+                    $trans->account,
+                    $amount,
+                    !empty($trans->paymethod) ? $trans->paymethod : 'Cash',
+                    'VOID-' . $trans->receipt . ' - ' . $reason,
+                    isset($trans->cheque_num) ? $trans->cheque_num : '',
+                    isset($trans->customer_name) ? $trans->customer_name : '',
+                    'LOAN DISBURSEMENT VOID',
+                    $trans->PID,
+                    date('Y-m-d'),
+                    $LID
+                );
+            } else {
+                $void_receipt = $this->finance_model->credit(
+                    $trans->account,
+                    $amount,
+                    !empty($trans->paymethod) ? $trans->paymethod : 'Cash',
+                    'VOID-' . $trans->receipt . ' - ' . $reason,
+                    isset($trans->cheque_num) ? $trans->cheque_num : '',
+                    isset($trans->customer_name) ? $trans->customer_name : '',
+                    $trans->PID,
+                    'LOAN DISBURSEMENT VOID',
+                    0,
+                    date('Y-m-d'),
+                    $LID
                 );
             }
-            // System comment must not trigger NORMAL WITHDRAWAL GL (loan GL reverse already covers 21110).
-            $void_receipt = $this->finance_model->debit(
-                $trans->account,
-                floatval($trans->amount),
-                !empty($trans->paymethod) ? $trans->paymethod : 'Cash',
-                'VOID-' . $trans->receipt . ' - ' . $reason,
-                isset($trans->cheque_num) ? $trans->cheque_num : '',
-                isset($trans->customer_name) ? $trans->customer_name : '',
-                'LOAN DISBURSEMENT VOID',
-                $trans->PID,
-                date('Y-m-d'),
-                $LID
-            );
             if (!$void_receipt) {
                 return array(
                     'success' => false,
-                    'message' => 'Failed to reverse savings deduction receipt ' . $trans->receipt . '.',
+                    'message' => 'Failed to reverse savings receipt ' . $trans->receipt . '.',
                 );
             }
             $count++;

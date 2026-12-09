@@ -63,9 +63,17 @@
                             $credit = isset($line['credit']) ? (float) $line['credit'] : 0.0;
                             $total_debit += $debit;
                             $total_credit += $credit;
+                            $acct_code = isset($line['account']) ? (string) $line['account'] : '';
+                            $acct_label = $acct_code;
+                            if ($acct_code !== '' && function_exists('account_row_info')) {
+                                $acct_info = account_row_info($acct_code);
+                                if ($acct_info && !empty($acct_info->name)) {
+                                    $acct_label = $acct_code . ' - ' . $acct_info->name;
+                                }
+                            }
                             ?>
                             <tr>
-                                <td><?php echo htmlspecialchars($line['account'], ENT_QUOTES, 'UTF-8'); ?></td>
+                                <td><?php echo htmlspecialchars($acct_label, ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td><?php echo htmlspecialchars(isset($line['description']) ? $line['description'] : '', ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td class="text-right"><?php echo $debit > 0 ? number_format($debit, 2) : ''; ?></td>
                                 <td class="text-right"><?php echo $credit > 0 ? number_format($credit, 2) : ''; ?></td>

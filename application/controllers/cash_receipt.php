@@ -284,8 +284,27 @@ class Cash_receipt extends CI_Controller {
             redirect(current_lang() . '/cash_receipt/cash_receipt_list', 'refresh');
         }
         if (!empty($receipt->received_from_type) && $receipt->received_from_type === 'loan_restructure') {
+            $this->load->model('loan_model');
+            $worksheet_lid = !empty($receipt->loan_release_lid) ? (string) $receipt->loan_release_lid : '';
+            if ($worksheet_lid === '') {
+                $linked = $this->db->where('PIN', current_user()->PIN)
+                    ->where('cash_receipt_id', (int) $id)
+                    ->order_by('id', 'DESC')
+                    ->limit(1)
+                    ->get('loan_contract_disburse')
+                    ->row();
+                if ($linked && !empty($linked->LID)) {
+                    $worksheet_lid = (string) $linked->LID;
+                }
+            }
+            if ($worksheet_lid !== '') {
+                $this->session->set_flashdata('message', lang('loan_restructure_edit_on_worksheet'));
+                redirect(current_lang() . '/loan/loan_disburse_entry/' . encode_id($worksheet_lid), 'refresh');
+                return;
+            }
             $this->session->set_flashdata('warning', lang('loan_restructure_edit_locked'));
             redirect(current_lang() . '/cash_receipt/cash_receipt_view/' . encode_id($id), 'refresh');
+            return;
         }
         
         // Form validation rules
@@ -670,6 +689,12 @@ class Cash_receipt extends CI_Controller {
             $this->session->set_flashdata('warning', lang('cash_receipt_cannot_delete_posted'));
             redirect(current_lang() . '/cash_receipt/cash_receipt_list', 'refresh');
             return;
+        }
+
+        $receipt = $this->cash_receipt_model->get_cash_receipt($id);
+        if ($receipt && !empty($receipt->received_from_type) && $receipt->received_from_type === 'loan_restructure') {
+            $this->load->model('loan_model');
+            $this->loan_model->void_restructure_for_cash_receipt($id, 'Deleted unposted restructuring receipt');
         }
         
         // Delete receipt

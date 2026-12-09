@@ -1614,14 +1614,30 @@ $pin = current_user()->PIN;
 
         $existing_release = $this->loan_model->get_pending_release($LID, $pin);
         if ($existing_release && isset($existing_release->release_status) && $existing_release->release_status === 'draft') {
-            $cd_note = !empty($existing_release->cash_disbursement_id)
-                ? (' (Cash Disbursement ID ' . (int) $existing_release->cash_disbursement_id . ')')
-                : '';
-            $this->session->set_flashdata('warning', lang('loan_release_linked_to_cd') . $cd_note);
-            redirect(current_lang() . '/loan/loan_disbursement', 'refresh');
-            return;
+            // Cash Disbursement draft stays locked here. A restructuring OR draft
+            // may be edited on the worksheet while the receipt is still unposted.
+            if (!empty($existing_release->cash_disbursement_id)) {
+                $cd_note = ' (Cash Disbursement ID ' . (int) $existing_release->cash_disbursement_id . ')';
+                $this->session->set_flashdata('warning', lang('loan_release_linked_to_cd') . $cd_note);
+                redirect(current_lang() . '/loan/loan_disbursement', 'refresh');
+                return;
+            }
+            if (!empty($existing_release->cash_receipt_id)) {
+                $this->load->model('cash_receipt_model');
+                $linked_cr_id = (int) $existing_release->cash_receipt_id;
+                if ($this->cash_receipt_model->is_receipt_posted_to_gl($linked_cr_id)) {
+                    $this->session->set_flashdata('warning', lang('loan_restructure_posted_edit_blocked'));
+                    redirect(current_lang() . '/cash_receipt/cash_receipt_view/' . encode_id($linked_cr_id), 'refresh');
+                    return;
+                }
+            } else {
+                $this->session->set_flashdata('warning', lang('loan_release_linked_to_cd'));
+                redirect(current_lang() . '/loan/loan_disbursement', 'refresh');
+                return;
+            }
         }
-        // release_status=pending: allow re-open/edit of the draft worksheet.
+        // release_status=pending, or draft linked to an unposted restructuring OR:
+        // allow re-open/edit of the worksheet.
 
         $this->form_validation->set_rules('disbursedate', lang('loan_disburse_date'), 'required|valid_date');
         $this->form_validation->set_rules('comment', lang('loan_comment'), 'required');
@@ -1637,6 +1653,11 @@ $pin = current_user()->PIN;
             $debits = $this->input->post('debit');
             $credits = $this->input->post('credit');
             $line_descriptions = $this->input->post('line_description');
+            $savings_accounts = $this->input->post('savings_account');
+            $savings_coa_map = array();
+            foreach ($this->finance_model->savings_coa_list() as $coa) {
+                $savings_coa_map[(string) $coa] = true;
+            }
             $line_items = array();
             $total_debit = 0;
             $total_credit = 0;
@@ -1645,11 +1666,19 @@ $pin = current_user()->PIN;
                     $debit = isset($debits[$key]) ? floatval(str_replace(',', '', $debits[$key])) : 0;
                     $credit = isset($credits[$key]) ? floatval(str_replace(',', '', $credits[$key])) : 0;
                     if (!empty($account) && ($debit > 0 || $credit > 0)) {
+                        $savings_link = '';
+                        if (is_array($savings_accounts) && isset($savings_accounts[$key])) {
+                            $savings_link = trim((string) $savings_accounts[$key]);
+                        }
+                        if (isset($savings_coa_map[(string) $account]) && $savings_link === '') {
+                            $this->data['warning'] = lang('loan_disburse_savings_link_required');
+                        }
                         $line_items[] = array(
                             'account' => $account,
                             'debit' => $debit,
                             'credit' => $credit,
                             'description' => isset($line_descriptions[$key]) ? $line_descriptions[$key] : '',
+                            'savings_account' => $savings_link,
                         );
                         $total_debit += $debit;
                         $total_credit += $credit;
@@ -1763,8 +1792,7 @@ $pin = current_user()->PIN;
 
                     $waived_penalty_total = round($waived_penalty_total + $row['penalty_waived'], 2);
                     $waived_interest_total = round($waived_interest_total + $row['interest_waived'], 2);
-                    // Product accounts for the server-built journal. The worksheet
-                    // preview is not the source of the posted lines.
+                    // Product accounts kept for waiver / settlement side effects.
                     $offset_accounts[(string) $old_lid] = array(
                         'principle_account' => isset($assessed['principle_account']) ? (string) $assessed['principle_account'] : '',
                         'penalty_account' => isset($assessed['penalty_account']) ? (string) $assessed['penalty_account'] : '',
@@ -1780,70 +1808,25 @@ $pin = current_user()->PIN;
             $offset_total = round($offset_total, 2);
             $waived_total = round($waived_penalty_total + $waived_interest_total, 2);
 
-            // Offsetting an old loan: the browser preview is discarded. The
-            // journal is built here from the approved new principal, the payment
-            // method account, and each old product's accounts.
+            // Offsetting an old loan: keep the Accounting Entries the operator
+            // saved on the worksheet. Entry Restructuring of Loans (OR) and the
+            // linked Cash Disbursement both copy those stored lines — do not
+            // rebuild/replace them here.
             if (!empty($offset_loans_selected) && empty($this->data['warning'])) {
                 $this->load->helper('loan_restructure');
-                $deduction_inputs = array();
-                $deduction_credit = array();
-                foreach (loan_disbursement_default_deductions() as $ded) {
-                    $deduction_credit[(string) $ded['account']] = $ded;
-                }
-                foreach ($line_items as $item) {
-                    $ded_account = isset($item['account']) ? (string) $item['account'] : '';
-                    $ded_credit = isset($item['credit']) ? floatval($item['credit']) : 0;
-                    if ($ded_credit > 0.009 && isset($deduction_credit[$ded_account])) {
-                        if (!isset($deduction_inputs[$ded_account])) {
-                            $deduction_inputs[$ded_account] = array(
-                                'account' => $ded_account,
-                                'amount' => 0.0,
-                                'description' => $deduction_credit[$ded_account]['description'],
-                            );
-                        }
-                        $deduction_inputs[$ded_account]['amount'] = round($deduction_inputs[$ded_account]['amount'] + $ded_credit, 2);
-                    }
-                }
-                $builder_loans = array();
-                foreach ($offset_loans_selected as $selected) {
-                    $builder_lid = (string) $selected['LID'];
-                    $builder_row = $selected['breakdown'];
-                    $builder_acct = isset($offset_accounts[$builder_lid]) ? $offset_accounts[$builder_lid] : array();
-                    $builder_loans[] = array(
-                        'LID' => $builder_lid,
-                        'principal' => $builder_row['principal'],
-                        'interest' => $builder_row['interest'],
-                        'penalty' => $builder_row['penalty'],
-                        'other' => $builder_row['other'],
-                        'penalty_waived' => $builder_row['penalty_waived'],
-                        'interest_waived' => $builder_row['interest_waived'],
-                        'principle_account' => isset($builder_acct['principle_account']) ? $builder_acct['principle_account'] : '',
-                        'interest_account' => isset($builder_acct['interest_account']) ? $builder_acct['interest_account'] : '',
-                        'penalty_account' => isset($builder_acct['penalty_account']) ? $builder_acct['penalty_account'] : '',
-                        'penalty_waived_account' => isset($builder_acct['penalty_waived_account']) ? $builder_acct['penalty_waived_account'] : '',
-                        'interest_waived_account' => isset($builder_acct['interest_waived_account']) ? $builder_acct['interest_waived_account'] : '',
-                    );
-                }
-                $pm_for_lines = (int) $this->input->post('payment_method');
-                $cash_for_lines = $this->loan_model->get_credit_account_for_payment_method($pm_for_lines);
-                $product_for_lines = $this->setting_model->loanproduct($loaninfo->product_type)->row();
-                $new_receivable = ($product_for_lines && !empty($product_for_lines->loan_principle_account))
-                    ? (string) $product_for_lines->loan_principle_account : '';
-                $built = build_restructure_journal(
-                    floatval($loaninfo->basic_amount),
-                    $cash_for_lines ? (string) $cash_for_lines : '',
-                    $new_receivable,
-                    $builder_loans,
-                    array_values($deduction_inputs)
-                );
-                if (empty($built['success'])) {
-                    $this->data['warning'] = !empty($built['message']) ? $built['message'] : lang('loan_evaluation_error');
+                if (empty($line_items)) {
+                    $this->data['warning'] = lang('loan_disburse_entries_required');
                 } else {
-                    $line_items = $built['lines'];
-                    $total_debit = $built['total_debit'];
-                    $total_credit = $built['total_credit'];
+                    $total_debit = 0.0;
+                    $total_credit = 0.0;
+                    foreach ($line_items as $item) {
+                        $total_debit += isset($item['debit']) ? floatval($item['debit']) : 0;
+                        $total_credit += isset($item['credit']) ? floatval($item['credit']) : 0;
+                    }
+                    $total_debit = round($total_debit, 2);
+                    $total_credit = round($total_credit, 2);
+                    $release_document = restructure_document_from_lines($line_items);
                     $restructure_built = true;
-                    $release_document = $built['document'];
                 }
             }
 
@@ -2070,7 +2053,12 @@ $pin = current_user()->PIN;
                     if ($this->db->trans_status() === FALSE) {
                         $this->data['warning'] = lang('loan_evaluation_error') . ' Transaction was rolled back. Please try again or contact support.';
                     } else {
-                        if ($release_document === 'cash_receipt') {
+                        $synced_cr = ($release_document === 'cash_receipt')
+                            ? $this->loan_model->get_pending_release($LID, $pin)
+                            : null;
+                        if ($release_document === 'cash_receipt' && $synced_cr && !empty($synced_cr->cash_receipt_id)) {
+                            $msg = lang('loan_restructure_worksheet_synced');
+                        } elseif ($release_document === 'cash_receipt') {
                             $msg = lang('loan_restructure_saved_or');
                         } else {
                             $msg = lang('loan_release_saved');
@@ -2083,6 +2071,9 @@ $pin = current_user()->PIN;
                         }
                         $this->session->set_flashdata('message', $msg);
                         if ($release_document === 'cash_receipt') {
+                            if ($synced_cr && !empty($synced_cr->cash_receipt_id)) {
+                                redirect(current_lang() . '/cash_receipt/cash_receipt_view/' . encode_id((int) $synced_cr->cash_receipt_id), 'refresh');
+                            }
                             redirect(current_lang() . '/cash_receipt/loan_restructure/' . encode_id($LID), 'refresh');
                         } else {
                             redirect(current_lang() . '/loan/loan_disbursement', 'refresh');
@@ -2210,6 +2201,36 @@ $pin = current_user()->PIN;
             $this->data['selected_offset_loans'] = array();
         }
         unset($this->data['_release_offset_loans']);
+
+        // Savings COA → member savings accounts for worksheet Link To dropdown.
+        $savings_coa_list = $this->finance_model->savings_coa_list();
+        $savings_accounts_by_coa = array();
+        foreach ($savings_coa_list as $coa) {
+            $savings_accounts_by_coa[(string) $coa] = array();
+        }
+        foreach ($this->finance_model->savings_member_account_list() as $sa) {
+            if ((string) $sa->PID !== (string) $loaninfo->PID) {
+                continue;
+            }
+            $coa_key = isset($sa->coa_account) ? trim((string) $sa->coa_account) : '';
+            if ($coa_key === '' || !isset($savings_accounts_by_coa[$coa_key])) {
+                continue;
+            }
+            $type_name = !empty($sa->account_type_name) ? $sa->account_type_name : 'Savings';
+            $label = $sa->account;
+            if (!empty($sa->old_members_acct)) {
+                $label .= ' (' . $sa->old_members_acct . ')';
+            }
+            $label .= ' — bal ' . number_format(isset($sa->balance) ? (float) $sa->balance : 0, 2);
+            $savings_accounts_by_coa[$coa_key][] = array(
+                'account' => (string) $sa->account,
+                'label' => $label,
+                'type_name' => $type_name,
+                'balance' => isset($sa->balance) ? (float) $sa->balance : 0,
+            );
+        }
+        $this->data['savings_coa_list'] = $savings_coa_list;
+        $this->data['savings_accounts_by_coa'] = $savings_accounts_by_coa;
 
         $this->data['basicinfo'] = $this->member_model->member_basic_info(null, $loaninfo->PID, $loaninfo->member_id)->row();
         $this->data['contactinfo'] = $this->member_model->member_contact($loaninfo->PID);

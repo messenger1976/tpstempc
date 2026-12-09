@@ -44,6 +44,12 @@ $selected_offset_loans = isset($selected_offset_loans) ? $selected_offset_loans 
 $existing_release = isset($existing_release) ? $existing_release : null;
 $existing_gl_items = isset($existing_gl_items) ? $existing_gl_items : array();
 $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : array();
+$savings_coa_list = isset($savings_coa_list) ? $savings_coa_list : array();
+$savings_accounts_by_coa = isset($savings_accounts_by_coa) ? $savings_accounts_by_coa : array();
+$savings_coa_lookup = array();
+foreach ($savings_coa_list as $sca) {
+    $savings_coa_lookup[(string) $sca] = true;
+}
 ?>
 
 <style type="text/css">
@@ -695,12 +701,13 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
                                     'debit' => isset($gi['debit']) ? $gi['debit'] : 0,
                                     'credit' => isset($gi['credit']) ? $gi['credit'] : 0,
                                     'desc' => isset($gi['description']) ? $gi['description'] : '',
+                                    'savings_account' => isset($gi['savings_account']) ? $gi['savings_account'] : '',
                                 );
                             }
                         }
                         if (empty($default_lines)) {
                             $default_lines = array(
-                                array('account' => $loan_principle_account, 'debit' => $basic_amount, 'credit' => 0, 'desc' => 'Loan principal'),
+                                array('account' => $loan_principle_account, 'debit' => $basic_amount, 'credit' => 0, 'desc' => 'Loan principal', 'savings_account' => ''),
                             );
                             foreach ($disburse_deductions as $ded) {
                                 $default_lines[] = array(
@@ -708,6 +715,7 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
                                     'debit' => 0,
                                     'credit' => isset($ded['amount']) ? $ded['amount'] : 0,
                                     'desc' => $ded['description'],
+                                    'savings_account' => '',
                                 );
                             }
                             $default_lines[] = array(
@@ -715,13 +723,17 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
                                 'debit' => 0,
                                 'credit' => $basic_amount,
                                 'desc' => 'Net cash to member',
+                                'savings_account' => '',
                             );
                         }
                         foreach ($default_lines as $line):
+                            $line_acct = isset($line['account']) ? (string) $line['account'] : '';
+                            $show_savings = isset($savings_coa_lookup[$line_acct]);
+                            $selected_savings = isset($line['savings_account']) ? (string) $line['savings_account'] : '';
                         ?>
-                        <?php // data-source="sys" is what rebuildGlLinesFromOffset() removes before
-                              // regenerating; without it the server rows survive the rebuild and
-                              // every account ends up in the table twice. ?>
+                        <?php // data-source="sys" is what a full rebuildGlLinesFromOffset() removes
+                              // before regenerating. On reopen with saved worksheet lines, init
+                              // uses preserveLines so these rows stay (same lines as the OR). ?>
                         <tr class="line-item" data-source="sys">
                             <td>
                                 <select class="form-control account-select" name="account[]">
@@ -729,7 +741,24 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
                                     <?php $this->load->view('finance/partials/coa_select_options', array('account_list' => $account_list, 'selected_account' => $line['account'])); ?>
                                 </select>
                             </td>
-                            <td><input type="text" name="line_description[]" class="form-control" value="<?php echo htmlspecialchars($line['desc']); ?>"/></td>
+                            <td>
+                                <input type="text" name="line_description[]" class="form-control" value="<?php echo htmlspecialchars($line['desc']); ?>"/>
+                                <div class="savings-link-wrap" style="<?php echo $show_savings ? '' : 'display:none;'; ?> margin-top:6px;">
+                                    <label class="control-label" style="font-size:11px; margin-bottom:2px;"><?php echo lang('loan_disburse_savings_link_label'); ?></label>
+                                    <select class="form-control savings-account-select" name="savings_account[]">
+                                        <option value=""><?php echo lang('loan_disburse_savings_link_placeholder'); ?></option>
+                                        <?php
+                                        if ($show_savings && !empty($savings_accounts_by_coa[$line_acct])) {
+                                            foreach ($savings_accounts_by_coa[$line_acct] as $sa_opt) {
+                                                $sel = ((string) $sa_opt['account'] === $selected_savings) ? ' selected="selected"' : '';
+                                                echo '<option value="' . htmlspecialchars($sa_opt['account'], ENT_QUOTES, 'UTF-8') . '"' . $sel . '>'
+                                                    . htmlspecialchars($sa_opt['label'], ENT_QUOTES, 'UTF-8') . '</option>';
+                                            }
+                                        }
+                                        ?>
+                                    </select>
+                                </div>
+                            </td>
                             <td><input type="number" step="0.01" min="0" name="debit[]" class="form-control debit-input" value="<?php echo $line['debit']; ?>" placeholder="0.00"/></td>
                             <td><input type="number" step="0.01" min="0" name="credit[]" class="form-control credit-input" value="<?php echo $line['credit']; ?>" placeholder="0.00"/></td>
                             <td>
@@ -774,6 +803,12 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
     var firstCreditAccount = <?php echo json_encode($default_credit_account); ?>;
     var newLoanAmount = <?php echo json_encode((float) $basic_amount); ?>;
     var newPrincipleAccount = <?php echo json_encode($loan_principle_account); ?>;
+    var hasSavedWorksheetLines = <?php echo (!empty($existing_gl_items) && is_array($existing_gl_items)) ? 'true' : 'false'; ?>;
+    var savingsCoaList = <?php echo json_encode(array_map('strval', $savings_coa_list)); ?>;
+    var savingsAccountsByCoa = <?php echo json_encode($savings_accounts_by_coa); ?>;
+    var savingsLinkLabel = <?php echo json_encode(lang('loan_disburse_savings_link_label')); ?>;
+    var savingsLinkPlaceholder = <?php echo json_encode(lang('loan_disburse_savings_link_placeholder')); ?>;
+    var savingsLinkRequiredMsg = <?php echo json_encode(lang('loan_disburse_savings_link_required')); ?>;
     var offsetExceedsMsg = <?php echo json_encode(lang('loan_offset_exceeds_new_loan')); ?>;
     var deductionsExceedMsg = <?php echo json_encode(lang('loan_disburse_deductions_exceed')); ?>;
     var offsetAccountMissingMsg = <?php echo json_encode(lang('loan_offset_account_missing')); ?>;
@@ -859,18 +894,70 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
             return $tmp.html();
         }
 
-        function addRow(account, debit, credit, desc, source) {
+        function isSavingsCoa(account) {
+            return (savingsCoaList || []).indexOf(String(account || '')) !== -1;
+        }
+
+        function buildSavingsOptionsHtml(account, selected) {
+            var opts = '<option value="">' + $('<div/>').text(savingsLinkPlaceholder || '').html() + '</option>';
+            var list = (savingsAccountsByCoa && savingsAccountsByCoa[String(account || '')]) ? savingsAccountsByCoa[String(account || '')] : [];
+            list.forEach(function (sa) {
+                var sel = String(sa.account) === String(selected || '') ? ' selected="selected"' : '';
+                opts += '<option value="' + String(sa.account).replace(/"/g, '&quot;') + '"' + sel + '>'
+                    + $('<div/>').text(sa.label || sa.account).html() + '</option>';
+            });
+            return opts;
+        }
+
+        function syncSavingsLinkForRow($row, preferredAccount) {
+            var account = String($row.find('.account-select').val() || '');
+            var $wrap = $row.find('.savings-link-wrap');
+            var $sel = $row.find('.savings-account-select');
+            if (!$wrap.length) {
+                $wrap = $('<div class="savings-link-wrap" style="display:none; margin-top:6px;">'
+                    + '<label class="control-label" style="font-size:11px; margin-bottom:2px;">'
+                    + $('<div/>').text(savingsLinkLabel || '').html() + '</label>'
+                    + '<select class="form-control savings-account-select" name="savings_account[]">'
+                    + '<option value=""></option></select></div>');
+                $row.find('input[name="line_description[]"]').after($wrap);
+                $sel = $wrap.find('.savings-account-select');
+            }
+            if (!$sel.length) {
+                return;
+            }
+            var previous = preferredAccount !== undefined ? preferredAccount : $sel.val();
+            if (isSavingsCoa(account)) {
+                $sel.html(buildSavingsOptionsHtml(account, previous));
+                if (previous && $sel.find('option[value="' + String(previous).replace(/"/g, '\\"') + '"]').length) {
+                    $sel.val(String(previous));
+                } else if ($sel.find('option').length === 2) {
+                    $sel.prop('selectedIndex', 1);
+                }
+                $wrap.show();
+            } else {
+                $sel.html('<option value=""></option>').val('');
+                $wrap.hide();
+            }
+        }
+
+        function addRow(account, debit, credit, desc, source, savingsAccount) {
             var tbody = $('#lineItemsTable tbody');
             var html = '<tr class="line-item" data-source="' + (source || 'manual') + '">' +
                 '<td><select class="form-control account-select" name="account[]">' +
                 makeAccountSelectHtml(account || '') + '</select></td>' +
-                '<td><input type="text" name="line_description[]" class="form-control" value="' + (desc || '').replace(/"/g, '&quot;') + '"/></td>' +
+                '<td><input type="text" name="line_description[]" class="form-control" value="' + (desc || '').replace(/"/g, '&quot;') + '"/>'
+                + '<div class="savings-link-wrap" style="display:none; margin-top:6px;">'
+                + '<label class="control-label" style="font-size:11px; margin-bottom:2px;">'
+                + $('<div/>').text(savingsLinkLabel || '').html() + '</label>'
+                + '<select class="form-control savings-account-select" name="savings_account[]">'
+                + '<option value=""></option></select></div></td>' +
                 '<td><input type="number" step="0.01" min="0" name="debit[]" class="form-control debit-input" value="' + (debit || '') + '" placeholder="0.00"/></td>' +
                 '<td><input type="number" step="0.01" min="0" name="credit[]" class="form-control credit-input" value="' + (credit || '') + '" placeholder="0.00"/></td>' +
                 '<td><button type="button" class="btn btn-danger btn-xs remove-line" title="<?php echo addslashes(lang('delete')); ?>"><i class="fa fa-trash"></i></button></td></tr>';
             var $row = $(html);
             tbody.append($row);
             initAccountSelect($row.find('.account-select'));
+            syncSavingsLinkForRow($row, savingsAccount || '');
             updateTotals();
             updateRemoveButtons();
             return $row;
@@ -945,10 +1032,14 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
         }
 
         /**
-         * Recompute the per-loan payoff column, the summary strip and the
-         * accounting lines from what is typed in the offset panel. Only rows this
-         * function created (data-source="sys") are replaced, so any extra lines
-         * added by hand survive.
+         * Recompute the per-loan payoff column, the summary strip and (unless
+         * preserveLines) the accounting lines from the offset panel.
+         *
+         * When a saved release worksheet is reopened (e.g. Back to worksheet from
+         * the restructuring OR), preserveLines keeps the stored GL rows so they
+         * match the cash receipt preview. Changing an offset / deduction later
+         * rebuilds as before. Only rows this function created (data-source="sys")
+         * are replaced on a full rebuild; hand-typed ("manual") rows survive.
          */
         function toggleOffsetRowState($row, isSelected) {
             var $controls = $row.find('.offset-amount, .offset-waive-input, .offset-waive-reason, input[type="text"][name^="offset_reason_note["]');
@@ -956,7 +1047,10 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
             $row.next('.offset-waive-row').find('.offset-waive-input, .offset-waive-reason, input[type="text"][name^="offset_reason_note["]').prop('disabled', !isSelected);
         }
 
-        function rebuildGlLinesFromOffset() {
+        function rebuildGlLinesFromOffset(options) {
+            options = options || {};
+            var preserveLines = !!options.preserveLines;
+
             $('.offset-loan-row').each(function() {
                 var $row = $(this);
                 var checked = $row.find('.offset-loan-cb').is(':checked');
@@ -1015,6 +1109,15 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
                 if (waivedTotal > 0.009 && !canApproveWaiver) {
                     offsetWarnings.push(<?php echo json_encode(lang('loan_waiver_pending_hint')); ?>);
                 }
+            }
+
+            if (preserveLines) {
+                if (offsetWarnings.length) {
+                    $warning.text(offsetWarnings.join(' ')).show();
+                }
+                updateTotals();
+                updateRemoveButtons();
+                return;
             }
 
             var cashAccount = firstCreditAccount || '';
@@ -1213,6 +1316,10 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
             }
         });
 
+        $(document).on('change', '#lineItemsTable .account-select', function() {
+            syncSavingsLinkForRow($(this).closest('tr'));
+        });
+
         $('#loanDisburseEntryForm').on('submit', function(e) {
             var offsets = getSelectedOffsets();
             // A payoff larger than the new loan is allowed - the member covers the
@@ -1226,6 +1333,24 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
             if (missingReason) {
                 e.preventDefault();
                 alert(<?php echo json_encode(lang('loan_waiver_reason_required_js')); ?>.replace('%s', missingReason));
+                return false;
+            }
+            var missingSavings = false;
+            $('#lineItemsTable tbody tr.line-item').each(function() {
+                var $row = $(this);
+                var account = String($row.find('.account-select').val() || '');
+                var debit = parseFloat($row.find('.debit-input').val()) || 0;
+                var credit = parseFloat($row.find('.credit-input').val()) || 0;
+                if (!isSavingsCoa(account) || (debit <= 0 && credit <= 0)) {
+                    return;
+                }
+                if (!String($row.find('.savings-account-select').val() || '')) {
+                    missingSavings = true;
+                }
+            });
+            if (missingSavings) {
+                e.preventDefault();
+                alert(savingsLinkRequiredMsg);
                 return false;
             }
             var totalDebit = 0, totalCredit = 0, hasItems = false;
@@ -1250,8 +1375,13 @@ $disburse_deductions = isset($disburse_deductions) ? $disburse_deductions : arra
         });
 
         $('.account-select').each(function() { initAccountSelect($(this)); });
+        $('#lineItemsTable tbody tr.line-item').each(function() {
+            syncSavingsLinkForRow($(this));
+        });
         updateRemoveButtons();
-        rebuildGlLinesFromOffset();
+        // Keep saved worksheet lines when returning from the restructuring OR
+        // (or reopening a pending release). Offset toggles / edits still rebuild.
+        rebuildGlLinesFromOffset({ preserveLines: hasSavedWorksheetLines });
 
         function ensureBootstrapDP(cb) {
             function wrapBootstrapDP() {

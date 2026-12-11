@@ -1033,6 +1033,33 @@ class Import extends CI_Controller {
                             $product = $this->setting_model->loanproduct($product_id)->row();
                             $member_info = $this->member_model->member_basic_info(null, null, $member_no)->row();
 
+                            // A loan that has not been disbursed will be scheduled from these
+                            // figures at Cash Disbursement. Reject a spreadsheet installment
+                            // that does not amortise the principal. Disbursed rows are left
+                            // exactly as imported.
+                            if ((int) $disbursed_status === 0) {
+                                $import_rules = $this->loanbase->gl_schedule_params($product->interest_method, $product->interval);
+                                $import_schedule = $this->loanbase->create_repayment_schedule(
+                                    $install_amount,
+                                    $product->interest_rate,
+                                    $install_no,
+                                    date('Y-m-d'),
+                                    $base_amount,
+                                    trim($loan_id),
+                                    $import_rules['interest_method'],
+                                    $import_rules['interval']
+                                );
+                                $import_overrun = $this->loanbase->schedule_overrun(is_array($import_schedule) ? $import_schedule : array(), $base_amount);
+                                if (empty($import_overrun['ok'])) {
+                                    $total_error++;
+                                    $report_array[] = '<div style="color:red;"> ==> Row No ' . $i . ' not imported !! Repayment schedule does not amortise the principal (schedule principal '
+                                        . number_format($import_overrun['total_principle'], 2)
+                                        . ', loan ' . number_format((float) $base_amount, 2)
+                                        . '). Correct the installment amount, term or rate.<br/></div>';
+                                    continue;
+                                }
+                            }
+
                             $createloan = array(
                                 'LID' => trim($loan_id),
                                 'PID' => trim($member_info->PID),

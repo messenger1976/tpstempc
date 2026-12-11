@@ -401,6 +401,10 @@ class Share extends CI_Controller {
                 && !$this->share_model->has_later_share_transactions($trans);
         }
 
+        // Meaningful Comment column: batch-enrich legacy "Loan Disbursement LNxxx" comments.
+        $this->load->helper('sl_comment');
+        $this->data['sl_comment_map'] = sl_comment_legacy_map($this->data['transactionlist']);
+
         $this->data['content'] = 'share/transaction_history';
         $this->load->view('template', $this->data);
     }

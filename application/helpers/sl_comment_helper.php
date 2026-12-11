@@ -116,6 +116,86 @@ if (!function_exists('sl_comment_loan_match_sql')) {
     }
 }
 
+if (!function_exists('sl_comment_void_tag')) {
+    /**
+     * Marker appended to a reversing row: "VOID-<receipt of the original row>".
+     * It is what makes a reversal idempotent (same convention as Savings / Share
+     * reversals, which use "VOID-<receipt> - reason").
+     */
+    function sl_comment_void_tag($receipt) {
+        return 'VOID-' . sl_comment_clean($receipt, 40);
+    }
+}
+
+if (!function_exists('sl_comment_build_void')) {
+    /**
+     * "Void Loan Release LN1265 (Bonus Loan) . LD-00478 . CD-14981 . VOID-<receipt>"
+     * The base text is capped so the trailing VOID-<receipt> tag always survives
+     * (total <= 190 chars; contribution_transaction.comment is VARCHAR(200)).
+     */
+    function sl_comment_build_void($base_comment, $receipt) {
+        $tag = sl_comment_sep() . sl_comment_void_tag($receipt);
+        $base = sl_comment_clean($base_comment);
+        if ($base === '') {
+            $base = 'Loan Release';
+        }
+        if (stripos($base, 'Void ') !== 0) {
+            $base = 'Void ' . $base;
+        }
+        $tag_len = strlen($tag);
+        return sl_comment_clean($base, max(20, 190 - $tag_len)) . $tag;
+    }
+}
+
+if (!function_exists('sl_comment_void_match_sql')) {
+    /**
+     * SQL condition: a reversing row already exists for this receipt (ends with VOID-<receipt>).
+     */
+    function sl_comment_void_match_sql($db, $receipt, $column = 'comment') {
+        $col = preg_replace('/[^A-Za-z0-9_.]/', '', (string) $column);
+        return $col . ' LIKE ' . $db->escape('%' . sl_comment_like_escape(sl_comment_void_tag($receipt)));
+    }
+}
+
+if (!function_exists('sl_comment_reverse_type')) {
+    /**
+     * Opposite ledger side for a reversing entry (CR <-> DR); '' when not CR/DR.
+     */
+    function sl_comment_reverse_type($trans_type) {
+        $t = strtoupper(trim((string) $trans_type));
+        if ($t === 'CR') {
+            return 'DR';
+        }
+        if ($t === 'DR') {
+            return 'CR';
+        }
+        return '';
+    }
+}
+
+if (!function_exists('sl_comment_void_loan_release')) {
+    /**
+     * Comment for the reversal of a loan-release SL row. A new-format stored comment
+     * is reused as is; a legacy "Loan Disbursement LNxxx" one is enriched from $details
+     * (array with product / release_no / cd_no).
+     */
+    function sl_comment_void_loan_release($stored_comment, $lid, $details, $receipt) {
+        $stored = trim((string) $stored_comment);
+        if (preg_match('/^Loan Release \S+ /i', $stored)) {
+            $base = $stored;
+        } else {
+            $d = is_array($details) ? $details : array();
+            $base = sl_comment_build_loan_release(
+                $lid,
+                isset($d['product']) ? $d['product'] : '',
+                isset($d['release_no']) ? $d['release_no'] : '',
+                isset($d['cd_no']) ? $d['cd_no'] : ''
+            );
+        }
+        return sl_comment_build_void($base, $receipt);
+    }
+}
+
 if (!function_exists('sl_comment_loan_details')) {
     /**
      * Product name, release no (LD-..) and cash disbursement no (CD-..) for loans.

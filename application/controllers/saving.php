@@ -1087,6 +1087,10 @@ class Saving extends CI_Controller {
 
         $this->data['transactionlist'] = $transactions;
 
+        // Meaningful Comment column: batch-enrich legacy "Loan Disbursement LNxxx" comments.
+        $this->load->helper('sl_comment');
+        $this->data['sl_comment_map'] = sl_comment_legacy_map($transactions);
+
         $this->data['content'] = 'saving/transaction_history';
         try {
             $this->load->view('template', $this->data);

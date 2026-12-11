@@ -7919,6 +7919,7 @@ class Loan_Model extends CI_Model {
 
         $this->load->model('finance_model');
         $this->load->model('share_model');
+        $this->load->model('contribution_model');
         $this->db->trans_start();
 
         $savings_rev = $this->_reverse_disbursement_savings_subledgers($LID, $reason);
@@ -7931,6 +7932,13 @@ class Loan_Model extends CI_Model {
         if (empty($share_rev['success'])) {
             $this->db->trans_rollback();
             return $share_rev;
+        }
+
+        // CBU (members_contribution / contribution_transaction) deductions of the release.
+        $cbu_rev = $this->_reverse_disbursement_cbu_subledgers($LID, $reason);
+        if (empty($cbu_rev['success'])) {
+            $this->db->trans_rollback();
+            return $cbu_rev;
         }
 
         // Disbursement GL often keyed by LID without refferenceID — filter by LID + description
@@ -7970,6 +7978,9 @@ class Loan_Model extends CI_Model {
         }
         if (!empty($share_rev['count'])) {
             $extra[] = $share_rev['count'] . ' share';
+        }
+        if (!empty($cbu_rev['count'])) {
+            $extra[] = $cbu_rev['count'] . ' CBU';
         }
         $msg = 'Loan disbursement voided with reversing GL entry.';
         if (!empty($extra)) {
@@ -8084,6 +8095,86 @@ class Loan_Model extends CI_Model {
                     'message' => !empty($result['message'])
                         ? ('Share deduction reverse failed: ' . $result['message'])
                         : ('Failed to reverse share receipt ' . $trans->receipt),
+                );
+            }
+            $count++;
+        }
+        return array('success' => true, 'count' => $count);
+    }
+
+    /**
+     * Reverse the CBU (Capital Build Up) entries a loan release posted, by adding
+     * an opposite contribution_transaction row and adjusting members_contribution
+     * (no second GL: the GL side is reversed by the caller's void_gl_lines_with_reversal).
+     *
+     * - Finds the release rows with sl_comment_loan_match_sql(), so both the legacy
+     *   "Loan Disbursement LNxxx" and the new "Loan Release LNxxx (...) . LD-.. . CD-.." match.
+     * - Does NOT filter by PID/PIN of members_contribution (legacy rows can carry PIN = 0).
+     * - Idempotent: a row already carrying a "... VOID-<receipt>" reversal is skipped.
+     * - Must run inside the caller's DB transaction.
+     *
+     * @return array{success:bool,count?:int,message?:string}
+     */
+    function _reverse_disbursement_cbu_subledgers($LID, $reason = '') {
+        $pin = current_user()->PIN;
+        $this->load->model('contribution_model');
+        $this->load->helper('sl_comment');
+        $rows = $this->db->where('PIN', $pin)
+            ->where(sl_comment_loan_match_sql($this->db, $LID), NULL, FALSE)
+            ->where_in('trans_type', array('CR', 'DR'))
+            ->order_by('id', 'DESC')
+            ->get('contribution_transaction')
+            ->result();
+        if (empty($rows)) {
+            return array('success' => true, 'count' => 0);
+        }
+        $details = sl_comment_loan_details(array($LID));
+        $d = isset($details[$LID]) ? $details[$LID] : array();
+        $count = 0;
+        foreach ($rows as $trans) {
+            $stored = trim((string) $trans->comment);
+            if (stripos($stored, 'void') === 0) {
+                continue; // a reversing row, never reverse it again
+            }
+            $already = $this->db->where('PIN', $pin)
+                ->where(sl_comment_void_match_sql($this->db, $trans->receipt), NULL, FALSE)
+                ->count_all_results('contribution_transaction');
+            if ($already > 0) {
+                continue;
+            }
+            $amount = round(floatval($trans->amount), 2);
+            if ($amount <= 0) {
+                continue;
+            }
+            $reverse = sl_comment_reverse_type($trans->trans_type);
+            $void_comment = sl_comment_void_loan_release($stored, $LID, $d, $trans->receipt);
+            $paymethod = !empty($trans->paymethod) ? $trans->paymethod : 'CASH DISBURSEMENT';
+            $now = date('Y-m-d H:i:s');
+            if ($reverse === 'DR') {
+                // The release credited CBU: take it back, but never below zero.
+                $bal = $this->contribution_model->contribution_balance($trans->PID, $trans->member_id);
+                $balance = $bal ? floatval($bal->balance) : 0;
+                if ($balance + 0.009 < $amount) {
+                    return array(
+                        'success' => false,
+                        'message' => 'Cannot reverse CBU deduction: the member CBU balance (' . number_format($balance, 2)
+                            . ') is less than the loan release credit of ' . number_format($amount, 2)
+                            . ' (receipt ' . $trans->receipt . '). Adjust CBU first.',
+                    );
+                }
+                $void_receipt = $this->contribution_model->debit(
+                    $trans->PID, $trans->member_id, $paymethod, $amount, $void_comment, '', $now, 'LOAN DISBURSEMENT VOID'
+                );
+            } else {
+                // The release debited CBU (offset / refund line): give it back.
+                $void_receipt = $this->contribution_model->credit(
+                    $trans->PID, $trans->member_id, $paymethod, $amount, $void_comment, '', '', 0, $now, 'LOAN DISBURSEMENT VOID'
+                );
+            }
+            if (!$void_receipt) {
+                return array(
+                    'success' => false,
+                    'message' => 'Failed to reverse CBU receipt ' . $trans->receipt . '.',
                 );
             }
             $count++;

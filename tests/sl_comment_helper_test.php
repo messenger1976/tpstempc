@@ -75,6 +75,27 @@ check('legacy map ignores plain and already rich comments', sl_comment_legacy_ma
 check('sl_comment_rich passes unknown through', sl_comment_rich(' dep ', array()) === 'dep');
 check('sl_comment_rich uses map', sl_comment_rich('Loan Disbursement LN1', array('Loan Disbursement LN1' => 'X')) === 'X');
 
+// Void / reversal comments and idempotency markers.
+$void = sl_comment_build_void("Loan Release LN1265 (Bonus Loan) $dot LD-00478 $dot CD-14981", '000ZGMW90001');
+check('void comment', $void === "Void Loan Release LN1265 (Bonus Loan) $dot LD-00478 $dot CD-14981 $dot VOID-000ZGMW90001");
+check('void comment does not double the Void prefix', strpos(sl_comment_build_void('Void Loan Release LN1', 'R1'), 'Void Void') === false);
+
+check('void comment <= 190 chars', strlen(sl_comment_build_void(str_repeat('x ', 400), 'ABC123456789')) <= 190);
+check('void comment ends with the void tag', substr(sl_comment_build_void(str_repeat('x ', 400), 'ABC123456789'), -17) === 'VOID-ABC123456789');
+check('void comment starts with Void (ledger shows it as a void)', stripos($void, 'void') === 0);
+// A reversal must never match the loan-release lookup again (it starts with "Void ").
+check('void comment is not a loan release row', strpos($void, 'Loan Release LN1265 ') !== 0 && strpos($void, 'Loan Disbursement') !== 0);
+check('legacy comment enriched on void', sl_comment_void_loan_release('Loan Disbursement LN1265', 'LN1265',
+    array('product' => 'Bonus Loan', 'release_no' => 'LD-00478', 'cd_no' => 'CD-14981'), 'R9')
+    === "Void Loan Release LN1265 (Bonus Loan) $dot LD-00478 $dot CD-14981 $dot VOID-R9");
+check('legacy comment without details', sl_comment_void_loan_release('Loan Disbursement LN7', 'LN7', array(), 'R9') === "Void Loan Release LN7 $dot VOID-R9");
+check('new comment reused on void', sl_comment_void_loan_release("Loan Release LN7 (X) $dot CD-1", 'LN7', array(), 'R9') === "Void Loan Release LN7 (X) $dot CD-1 $dot VOID-R9");
+check('void tag sql is an exact suffix match', sl_comment_void_match_sql(new Fake_Db(), 'R9') === "comment LIKE '%VOID-R9'");
+check('void tag sql escapes wildcards', strpos(sl_comment_void_match_sql(new Fake_Db(), 'R_9%'), 'VOID-R\\\\_9\\\\%') !== false);
+check('reverse type CR->DR', sl_comment_reverse_type('CR') === 'DR');
+check('reverse type dr->CR', sl_comment_reverse_type(' dr ') === 'CR');
+check('reverse type other is empty', sl_comment_reverse_type('INT') === '');
+
 // HTML output is escaped.
 $html = sl_comment_particulars_html('DEPOSIT [CASH DISBURSEMENT]', '<script>alert(1)</script>');
 check('html escaped', strpos($html, '<script>') === false && strpos($html, '&lt;script&gt;') !== false);

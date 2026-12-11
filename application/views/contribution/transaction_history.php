@@ -498,6 +498,7 @@ $source_type_options = isset($source_type_options) && is_array($source_type_opti
                         <th><?php echo lang('index_name'); ?></th>
                         <th><?php echo lang('index_transtype'); ?></th>
                         <th><?php echo lang('index_source'); ?></th>
+                        <th style="min-width:220px;">Comment</th>
                         <th><?php echo lang('index_transmethod'); ?></th>
                         <th><?php echo lang('index_chequeno'); ?></th>
                         <th style="text-align:right;"><?php echo lang('index_amount'); ?></th>
@@ -522,6 +523,7 @@ $source_type_options = isset($source_type_options) && is_array($source_type_opti
                                 <td><?php echo htmlspecialchars($full_name, ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td><?php echo htmlspecialchars($value->trans_type, ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td><?php echo htmlspecialchars(isset($value->transaction_source) ? $value->transaction_source : '', ENT_QUOTES, 'UTF-8'); ?></td>
+                                <td style="min-width:220px; max-width:380px; white-space:normal; word-break:break-word;"><?php echo sl_comment_particulars_html(isset($value->system_comment) ? $value->system_comment : '', isset($value->comment) ? $value->comment : '', isset($sl_comment_map) ? $sl_comment_map : array()); ?></td>
                                 <td><?php echo htmlspecialchars($value->paymethod, ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td><?php echo htmlspecialchars($value->cheque_num, ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td class="amount-cell"><?php echo number_format($value->amount, 2); ?></td>
@@ -548,7 +550,7 @@ $source_type_options = isset($source_type_options) && is_array($source_type_opti
                         <?php } ?>
                     <?php } else { ?>
                         <tr>
-                            <td colspan="12">
+                            <td colspan="13">
                                 <div class="empty-state">
                                     <i class="fa fa-list"></i>
                                     No CBU transactions found for the current filters.

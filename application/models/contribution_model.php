@@ -45,7 +45,7 @@ class Contribution_Model extends CI_Model {
     
     
 
-    function debit($pid, $member_id, $paymethod, $amount, $comment='', $cheque_num='', $date='') {
+    function debit($pid, $member_id, $paymethod, $amount, $comment='', $cheque_num='', $date='', $system_comment='') {
         $pin = current_user()->PIN;
         $current_balance = $this->ensure_members_contribution($pid, $member_id, $pin);
         $previous_balance = $current_balance ? $current_balance->balance : 0;
@@ -72,7 +72,8 @@ class Contribution_Model extends CI_Model {
         if ($date !== '') {
             $this->db->set('createdon', $date);
         }
-        $systemcomment = 'WITHDRAWAL';
+        // Optional explicit type (e.g. 'LOAN DISBURSEMENT VOID' for a loan-release reversal).
+        $systemcomment = trim((string) $system_comment) !== '' ? trim((string) $system_comment) : 'WITHDRAWAL';
         $this->db->set('system_comment', $systemcomment);
         $this->db->set('createdby', $this->session->userdata('user_id'));
         $insert = $this->db->insert('contribution_transaction');
@@ -83,7 +84,7 @@ class Contribution_Model extends CI_Model {
         return FALSE;
     }
 
-    function credit($pid, $member_id, $paymethod, $amount, $comment, $cheque_num,$month,$auto=0,$date='') {
+    function credit($pid, $member_id, $paymethod, $amount, $comment, $cheque_num,$month,$auto=0,$date='', $system_comment='') {
        $pin = current_user()->PIN;
         $current_balance = $this->ensure_members_contribution($pid, $member_id, $pin);
         $previous_balance = $current_balance ? $current_balance->balance : 0;
@@ -150,6 +151,9 @@ class Contribution_Model extends CI_Model {
             }
         } else {
             $systemcomment = 'CONTRIBUTION_MIGRATED';
+        }
+        if (trim((string) $system_comment) !== '') {
+            $systemcomment = trim((string) $system_comment);
         }
         $this->db->set('system_comment', $systemcomment);
         $this->db->set('createdby', $this->session->userdata('user_id'));

@@ -514,6 +514,7 @@ $account_type_filter = isset($account_type_filter) && $account_type_filter !== '
                         <th><?php echo lang('index_name'); ?></th>
                         <th><?php echo lang('index_transtype'); ?></th>
                         <th><?php echo lang('index_source'); ?></th>
+                        <th style="min-width:220px;">Comment</th>
                         <th><?php echo lang('index_transmethod'); ?></th>
                         <th style="text-align:right;"><?php echo lang('index_amount'); ?></th>
                         <th><?php echo lang('index_trans_date'); ?></th>
@@ -553,6 +554,7 @@ $account_type_filter = isset($account_type_filter) && $account_type_filter !== '
                                 <td><?php echo htmlspecialchars($holder_name, ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td><span class="trans-pill <?php echo $trans_pill_class; ?>"><?php echo htmlspecialchars($trans_type_label, ENT_QUOTES, 'UTF-8'); ?></span></td>
                                 <td><?php echo htmlspecialchars(isset($value->transaction_source) ? $value->transaction_source : '', ENT_QUOTES, 'UTF-8'); ?></td>
+                                <td style="min-width:220px; max-width:380px; white-space:normal; word-break:break-word;"><?php echo sl_comment_particulars_html(isset($value->system_comment) ? $value->system_comment : '', isset($value->comment) ? $value->comment : '', isset($sl_comment_map) ? $sl_comment_map : array()); ?></td>
                                 <td>
                                     <?php echo htmlspecialchars(isset($value->paymethod) ? $value->paymethod : '', ENT_QUOTES, 'UTF-8'); ?>
                                     <?php if (isset($value->is_void_entry) && $value->is_void_entry && !empty($value->void_original_method)) { ?>
@@ -612,7 +614,7 @@ $account_type_filter = isset($account_type_filter) && $account_type_filter !== '
                         <?php } ?>
                     <?php } else { ?>
                         <tr>
-                            <td colspan="10">
+                            <td colspan="11">
                                 <div class="empty-state">
                                     <i class="fa fa-list"></i>
                                     <?php echo lang('no_records_found'); ?>

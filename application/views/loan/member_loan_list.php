@@ -38,7 +38,7 @@
                      echo anchor($bb_list_url, ' <i class="fa fa-folder-open"></i> ' . lang('loan_beginning_balance_manage'));
                  } else {
                      echo anchor(current_lang() . "/loan/view_indetail/" . encode_id($value->LID), ' <i class="fa fa-folder-open"></i> ' . lang('loan_view_detail'));
-                     if ($value->edit == 0) {
+                     if (!empty($value->show_loan_edit)) {
                          echo anchor(current_lang().'/loan/loan_editing/'.encode_id($value->LID),' |  <i class="fa fa-edit"></i> ' . lang('button_edit'));
                      }
                  }

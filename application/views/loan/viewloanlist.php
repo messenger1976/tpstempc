@@ -643,7 +643,7 @@ $clear_filter_url = site_url(current_lang() . '/loan/loan_viewlist?clear=1');
                                             }
                                         } else {
                                             echo anchor(current_lang() . "/loan/view_indetail/" . encode_id($value->LID), ' <i class="fa fa-folder-open"></i> ' . lang('loan_view_detail'), 'class="btn btn-primary btn-xs" title="' . htmlspecialchars(lang('loan_view_detail'), ENT_QUOTES, 'UTF-8') . '"');
-                                            if ($value->edit == 0) {
+                                            if (!empty($value->show_loan_edit)) {
                                                 echo anchor(current_lang() . '/loan/loan_editing/' . encode_id($value->LID), ' <i class="fa fa-edit"></i> ' . lang('button_edit'), 'class="btn btn-default btn-xs" title="' . htmlspecialchars(lang('button_edit'), ENT_QUOTES, 'UTF-8') . '"');
                                             }
                                             // Printable forms (TPSTEMPC-12 / TPSTEMPC-13) for every product and every status.

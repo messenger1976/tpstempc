@@ -344,6 +344,25 @@ class Loanbase {
     }
 
     /**
+     * Whether a loan-list row should show the Edit button.
+     *
+     * Same rule as terms_can_be_edited(): an application still being prepared
+     * (edit = 0) can be opened, and so can an undisbursed loan with no schedule
+     * whose stored installment does not amortise. Disbursed loans, loans that
+     * already have a schedule, and evaluated loans whose installment amortises
+     * stay hidden.
+     */
+    function loan_list_shows_edit($disburse, $edit_flag, $schedule_rows, $installment_amount, $rate, $term, $principal, $interest_method, $interval) {
+        $amortises = true;
+        if ((int) $disburse !== 1 && (int) $schedule_rows <= 0 && (int) $edit_flag !== 0) {
+            $amortises = $this->stored_contract_amortises(
+                $installment_amount, $rate, $term, $principal, $interest_method, $interval
+            );
+        }
+        return $this->terms_can_be_edited($disburse, $edit_flag, $schedule_rows, $amortises);
+    }
+
+    /**
      * Amounts to write when an edited loan is saved.
      *
      * $stored describes the contract as it is now (used only to decide whether

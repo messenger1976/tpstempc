@@ -226,9 +226,32 @@ check('a zero principal is rejected', empty($missing['ok']) && $missing['reason'
 $no_interval = $lb->quote_contract(24, 20000, 2, 2, 9, 'I');
 check('an unknown interval is rejected', empty($no_interval['ok']) && $no_interval['reason'] === 'no_interval');
 
+// Loan List Edit button: same unlock rule as the edit page.
+function list_shows($label, $disburse, $edit, $schedule_rows, $installment, $method, $expected) {
+    global $lb;
+    $visible = $lb->loan_list_shows_edit($disburse, $edit, $schedule_rows, $installment, 24, 2, 20000, $method, 1);
+    check($label, $visible === $expected);
+}
+list_shows('LN219 list shows Edit', 0, 1, 0, 12376.05, 2, true);
+list_shows('open application list shows Edit', 0, 0, 0, 10400.00, 2, true);
+list_shows('open application with a stale installment still shows Edit', 0, 0, 0, 12376.05, 2, true);
+list_shows('healthy evaluated loan hides Edit', 0, 1, 0, 10400.00, 2, false);
+list_shows('disbursed stale loan hides Edit', 1, 1, 0, 12376.05, 2, false);
+list_shows('disbursed application hides Edit', 1, 0, 0, 10400.00, 2, false);
+list_shows('unscheduled is required: a stale loan with a schedule hides Edit', 0, 1, 2, 12376.05, 2, false);
+list_shows('an open application that already has a schedule hides Edit', 0, 0, 3, 10400.00, 2, false);
+list_shows('declining stale installment shows Edit', 0, 1, 0, 12376.05, 1, true);
+list_shows('declining healthy installment hides Edit', 0, 1, 0, 10300.99, 1, false);
+
 $controller = file_get_contents(dirname(__DIR__) . '/application/controllers/loan.php');
 check('loan edit no longer writes total_interest_amount with a trailing tab', strpos($controller, "total_interest_amount\t") === false);
 check('loan edit no longer writes total_loan with a trailing tab', strpos($controller, "total_loan\t") === false);
+$list_view = file_get_contents(dirname(__DIR__) . '/application/views/loan/viewloanlist.php');
+$member_list = file_get_contents(dirname(__DIR__) . '/application/views/loan/member_loan_list.php');
+check('loan list Edit button uses show_loan_edit', strpos($list_view, 'show_loan_edit') !== false);
+check('loan list Edit button is not gated only on edit == 0', strpos($list_view, 'if ($value->edit == 0)') === false);
+check('member loan list Edit button uses show_loan_edit', strpos($member_list, 'show_loan_edit') !== false);
+check('member loan list Edit button is not gated only on edit == 0', strpos($member_list, 'if ($value->edit == 0)') === false);
 
 if ($failures > 0) {
     echo "\n$failures failed\n";

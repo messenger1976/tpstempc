@@ -439,12 +439,10 @@ class Loan extends CI_Controller {
     }
 
     /**
-     * Product rules the release poster will use for this contract.
+     * Interest method and interval the release poster will use for a product.
      * @return array{interest_method:int,interval:int}
      */
-    private function _loan_product_schedule_rules($loaninfo) {
-        $product = ($loaninfo && !empty($loaninfo->product_type))
-            ? $this->setting_model->loanproduct($loaninfo->product_type)->row() : null;
+    private function _schedule_rules_for_product($product) {
         // Same fallback as the release poster: unknown method is declining
         // balance, and a missing interval is monthly. A missing product cannot
         // be scheduled, so the contract stays editable until a product is chosen.
@@ -454,6 +452,82 @@ class Loan extends CI_Controller {
         $method = isset($product->interest_method) ? $product->interest_method : 1;
         $interval = isset($product->interval) ? $product->interval : 1;
         return $this->loanbase->gl_schedule_params($method, $interval);
+    }
+
+    private function _loan_product_schedule_rules($loaninfo) {
+        $product = ($loaninfo && !empty($loaninfo->product_type))
+            ? $this->setting_model->loanproduct($loaninfo->product_type)->row() : null;
+        return $this->_schedule_rules_for_product($product);
+    }
+
+    /**
+     * Flag each contract row with show_loan_edit using loan_list_shows_edit().
+     * Beginning-balance rows that are not yet a contract keep the flag off.
+     */
+    private function _mark_loan_list_edit($rows) {
+        if (empty($rows) || !is_array($rows)) {
+            return $rows;
+        }
+        $pin = current_user()->PIN;
+        $lids = array();
+        $product_ids = array();
+        foreach ($rows as $row) {
+            if (!empty($row->is_beginning_balance) || empty($row->LID)) {
+                continue;
+            }
+            $lids[(string) $row->LID] = (string) $row->LID;
+            if (!empty($row->product_type)) {
+                $product_ids[(int) $row->product_type] = (int) $row->product_type;
+            }
+        }
+
+        $schedule_counts = array();
+        if (!empty($lids)) {
+            $escaped = array();
+            foreach ($lids as $lid) {
+                $escaped[] = $this->db->escape($lid);
+            }
+            $counted = $this->db->query(
+                'SELECT LID, COUNT(*) AS cnt FROM loan_contract_repayment_schedule WHERE PIN = ? AND LID IN (' . implode(',', $escaped) . ') GROUP BY LID',
+                array($pin)
+            )->result();
+            foreach ($counted as $counted_row) {
+                $schedule_counts[(string) $counted_row->LID] = (int) $counted_row->cnt;
+            }
+        }
+
+        $products = array();
+        if (!empty($product_ids)) {
+            $this->db->where('PIN', $pin);
+            $this->db->where_in('id', array_values($product_ids));
+            foreach ($this->db->get('loan_product')->result() as $product) {
+                $products[(int) $product->id] = $product;
+            }
+        }
+
+        foreach ($rows as $row) {
+            if (!empty($row->is_beginning_balance) || empty($row->LID)) {
+                $row->show_loan_edit = 0;
+                continue;
+            }
+            $product = (!empty($row->product_type) && isset($products[(int) $row->product_type]))
+                ? $products[(int) $row->product_type] : null;
+            $rules = $this->_schedule_rules_for_product($product);
+            $schedule_rows = isset($schedule_counts[(string) $row->LID]) ? $schedule_counts[(string) $row->LID] : 0;
+            $row->schedule_rows = $schedule_rows;
+            $row->show_loan_edit = $this->loanbase->loan_list_shows_edit(
+                isset($row->disburse) ? $row->disburse : 0,
+                isset($row->edit) ? $row->edit : 0,
+                $schedule_rows,
+                isset($row->installment_amount) ? $row->installment_amount : 0,
+                isset($row->rate) ? $row->rate : 0,
+                isset($row->number_istallment) ? $row->number_istallment : 0,
+                isset($row->basic_amount) ? $row->basic_amount : 0,
+                $rules['interest_method'],
+                $rules['interval']
+            ) ? 1 : 0;
+        }
+        return $rows;
     }
 
     private function _loan_terms_view_state($loaninfo) {
@@ -1338,7 +1412,7 @@ $pin = current_user()->PIN;
 
         $sql.= " ORDER BY loan_contract.applicationdate ASC";
 
-        $this->data['loan_list'] = $this->db->query($sql)->result();
+        $this->data['loan_list'] = $this->_mark_loan_list_edit($this->db->query($sql)->result());
         $this->data['content'] = 'loan/member_loan_list';
         $this->load->view('template', $this->data);
     }
@@ -2613,7 +2687,7 @@ $pin = current_user()->PIN;
         $this->data['page_start'] = (int) $page;
         $this->data['per_page'] = (int) $config["per_page"];
 
-        $this->data['loan_list'] = $this->loan_model->search_loan($key, $config["per_page"], $page, $status_filter, $product_id, $date_from, $date_to);
+        $this->data['loan_list'] = $this->_mark_loan_list_edit($this->loan_model->search_loan($key, $config["per_page"], $page, $status_filter, $product_id, $date_from, $date_to));
         // Fix Closed loans that still have principal on the list page.
         if (!empty($this->data['loan_list'])) {
             foreach ($this->data['loan_list'] as $loan_row) {

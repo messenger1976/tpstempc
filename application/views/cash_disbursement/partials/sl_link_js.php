@@ -68,7 +68,7 @@ function cdSlSyncRow($row) {
     $pid.val(member.pid || '');
     $mid.val(member.member_id || '');
     if (kind === 'loan') {
-        $sel.hide().html('<option value=""></option>').val('');
+        $sel.hide().prop('disabled', false).html('<option value=""></option>').val('');
         $type.val('');
         if (String($('#paid_to_type').val() || '') === 'loan_release') {
             cdSlNote($note, texts.loanOk, false);
@@ -108,17 +108,52 @@ function cdSlSyncRow($row) {
         }
         return;
     }
-    $sel.hide().html('<option value=""></option>').val('');
+    // CBU / share: one subsidiary ledger per member, so show it as a single
+    // fixed option in the same picker the savings lines use. The option value
+    // stays "" and the select stays enabled, so savings_account[] still posts
+    // one (empty) entry per row and the backend keeps savings_account NULL.
     $wrap.attr('data-savings', '');
     if (kind === 'cbu') {
         $type.val('cbu');
-        cdSlNote($note, member.cbu_open ? texts.cbuOk : texts.noCbu, !member.cbu_open);
+        if (member.cbu_open) {
+            cdSlShowFixedLedger($sel, cdSlLedgerLabel('cbu', member));
+            cdSlNote($note, '', false);
+        } else {
+            $sel.hide().prop('disabled', false).html('<option value=""></option>').val('');
+            cdSlNote($note, texts.noCbu, true);
+        }
         return;
     }
     if (kind === 'share') {
         $type.val('share');
-        cdSlNote($note, member.share_configured ? texts.shareOk : texts.noShare, !member.share_configured);
+        if (member.share_configured) {
+            cdSlShowFixedLedger($sel, cdSlLedgerLabel('share', member));
+            cdSlNote($note, '', false);
+        } else {
+            $sel.hide().prop('disabled', false).html('<option value=""></option>').val('');
+            cdSlNote($note, texts.noShare, true);
+        }
     }
+}
+function cdSlShowFixedLedger($sel, label) {
+    $sel.show().prop('disabled', false).html('<option value="" selected>' + cdSlEscape(label) + '</option>').val('');
+}
+function cdSlAmount(value) {
+    var n = parseFloat(value);
+    if (isNaN(n)) n = 0;
+    var parts = n.toFixed(2).split('.');
+    parts[0] = parts[0].replace(/\B(?=(\d{3})+(?!\d))/g, ',');
+    return parts.join('.');
+}
+function cdSlLedgerLabel(kind, member) {
+    member = member || {};
+    var ready = (kind === 'cbu') ? member.cbu_label : member.share_label;
+    if (ready) return String(ready);
+    var pid = String(member.pid || '');
+    var mid = String((kind === 'cbu' && member.cbu_member_id) ? member.cbu_member_id : (member.member_id || ''));
+    var balance = (kind === 'cbu') ? member.cbu_balance : member.share_balance;
+    var title = (kind === 'cbu') ? 'Capital Build Up' : 'Paid-up Capital';
+    return title + ' \u2014 ' + (mid || pid) + ' (PID ' + pid + ') \u2014 ' + cdSlAmount(balance);
 }
 function cdSlSyncAll() {
     $('#lineItemsTable tbody tr.line-item').each(function(){ cdSlSyncRow($(this)); });
@@ -157,6 +192,14 @@ $(document).on('change', '.account-select', function(){
 });
 $(document).on('change', '.savings-account-select', function(){
     var $wrap = $(this).closest('.sl-link-wrap');
+    var $changedRow = $(this).closest('tr');
+    var changedKind = cdSlKind(String($changedRow.find('.account-select').val() || ''));
+    if (changedKind === 'cbu' || changedKind === 'share') {
+        // Fixed single-ledger picker: never remember a value for savings_account.
+        $wrap.attr('data-savings', '');
+        cdSlSyncRow($changedRow);
+        return;
+    }
     $wrap.attr('data-savings', $(this).val() || '');
     cdSlSyncRow($(this).closest('tr'));
 });

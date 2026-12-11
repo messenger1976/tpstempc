@@ -1038,12 +1038,50 @@ class Cash_disbursement_model extends CI_Model {
             }
         }
         $cbu_open = false;
+        $cbu_id = '';
+        $cbu_member_id = '';
         if ($pid !== '' && $this->db->table_exists('contribution_settings')) {
             $cbu_row = $this->db->query(
-                'SELECT id FROM contribution_settings WHERE PIN = ? AND PID = ? LIMIT 1',
+                'SELECT id, member_id FROM contribution_settings WHERE PIN = ? AND PID = ? LIMIT 1',
                 array($pin, $pid)
             )->row();
             $cbu_open = (bool) $cbu_row;
+            if ($cbu_row) {
+                $cbu_id = trim((string) $cbu_row->id);
+                $cbu_member_id = isset($cbu_row->member_id) ? trim((string) $cbu_row->member_id) : '';
+            }
+        }
+        // CBU subsidiary ledger balance (members_contribution). Legacy rows can
+        // carry PIN = 0, so match on PID / member_id like contribution_balance().
+        $cbu_balance = 0.0;
+        $cbu_ledger_found = false;
+        if ($pid !== '' && $this->db->table_exists('members_contribution')) {
+            $cbu_lookup_mid = ($member_id !== '') ? $member_id : $cbu_member_id;
+            $cbu_balance_row = null;
+            if ($cbu_lookup_mid !== '') {
+                $cbu_balance_row = $this->db->query(
+                    'SELECT id, balance FROM members_contribution WHERE PID = ? AND TRIM(member_id) = ? ORDER BY id ASC LIMIT 1',
+                    array($pid, $cbu_lookup_mid)
+                )->row();
+            }
+            if (!$cbu_balance_row) {
+                $cbu_balance_row = $this->db->query(
+                    'SELECT id, balance FROM members_contribution WHERE PID = ? ORDER BY id ASC LIMIT 1',
+                    array($pid)
+                )->row();
+            }
+            if ($cbu_balance_row) {
+                $cbu_ledger_found = true;
+                $cbu_balance = (float) $cbu_balance_row->balance;
+            }
+        }
+        if ($cbu_member_id === '') {
+            $cbu_member_id = $member_id;
+        }
+        $cbu_label = '';
+        if ($cbu_open) {
+            $cbu_label = 'Capital Build Up — ' . ($cbu_member_id !== '' ? $cbu_member_id : $pid) . ' (PID ' . $pid . ')';
+            $cbu_label .= ' — ' . ($cbu_ledger_found ? number_format($cbu_balance, 2) : '0.00');
         }
         $share_configured = false;
         $share_balance = 0.0;
@@ -1052,12 +1090,21 @@ class Cash_disbursement_model extends CI_Model {
         if ($share_setup && isset($share_setup->amount) && (float) $share_setup->amount > 0) {
             $share_configured = true;
         }
+        $share_open = false;
+        $share_id = '';
         if ($pid !== '' && $member_id !== '') {
             $this->load->model('share_model');
             $share_info = $this->share_model->share_member_info($pid, $member_id);
             if ($share_info) {
+                $share_open = true;
+                $share_id = isset($share_info->id) ? trim((string) $share_info->id) : '';
                 $share_balance = (float) $share_info->amount + (float) $share_info->remainbalance;
             }
+        }
+        $share_label = '';
+        if ($pid !== '') {
+            $share_label = 'Paid-up Capital — ' . ($member_id !== '' ? $member_id : $pid) . ' (PID ' . $pid . ')';
+            $share_label .= ' — ' . number_format($share_balance, 2);
         }
         $catalog = $this->sl_catalog();
         return array(
@@ -1068,8 +1115,15 @@ class Cash_disbursement_model extends CI_Model {
             'savings_by_coa' => empty($savings_by_coa) ? new stdClass() : $savings_by_coa,
             'cbu_open' => $cbu_open,
             'cbu_account' => $catalog['cbu'],
+            'cbu_id' => $cbu_id,
+            'cbu_member_id' => $cbu_member_id,
+            'cbu_balance' => round($cbu_balance, 2),
+            'cbu_label' => $cbu_label,
             'share_configured' => $share_configured,
+            'share_open' => $share_open,
+            'share_id' => $share_id,
             'share_balance' => round($share_balance, 2),
+            'share_label' => $share_label,
         );
     }
 

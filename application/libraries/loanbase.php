@@ -196,4 +196,199 @@ class Loanbase {
         return ($repay / $tmp);
     }
 
+    /**
+     * Interest method the Cash Disbursement release uses when it builds a
+     * schedule. An unknown method is treated as declining balance, the same
+     * fallback as loan_model::_finalize_linked_loan_release. The interval is
+     * passed through; only 1 (monthly) and 2 (weekly) can be quoted.
+     *
+     * @return array{interest_method:int,interval:int}
+     */
+    function gl_schedule_params($interest_method, $interval) {
+        $method = ((int) $interest_method === 1 || (int) $interest_method === 2) ? (int) $interest_method : 1;
+        return array('interest_method' => $method, 'interval' => (int) $interval);
+    }
+
+    /**
+     * Installment, interest and total that create_repayment_schedule() will
+     * actually amortise for these terms.
+     *
+     * The figures are derived from principal, term, rate, method and interval.
+     * A caller-supplied installment is not an input: that is what left edited
+     * contracts with a stale installment_amount that later failed the
+     * disbursement schedule_overrun() check.
+     *
+     * @return array{ok:bool,reason:string,principal:float,installment_amount:float,total_interest_amount:float,total_loan:float,overrun:array}
+     */
+    function quote_contract($rate, $principal, $installment, $interest_method = 1, $interval = 1, $LID = 'QUOTE') {
+        $principal = round((float) $principal, 2);
+        $rate = (float) $rate;
+        $term = $installment;
+        $empty = array(
+            'ok' => false,
+            'reason' => 'incomplete',
+            'principal' => $principal,
+            'installment_amount' => 0.0,
+            'total_interest_amount' => 0.0,
+            'total_loan' => $principal,
+            'overrun' => array(),
+        );
+        if ($principal <= 0 || (float) $term < 1) {
+            return $empty;
+        }
+
+        $rules = $this->gl_schedule_params($interest_method, $interval);
+        $method = $rules['interest_method'];
+        $every = $rules['interval'];
+        if ($every !== 1 && $every !== 2) {
+            $empty['reason'] = 'no_interval';
+            return $empty;
+        }
+
+        $periodic = ($every === 1) ? (($rate / 12) / 100) : (($rate / 52) / 100);
+        if ($method === 1 && $periodic <= 0) {
+            $empty['reason'] = 'zero_rate';
+            return $empty;
+        }
+
+        $installment_amount = $this->get_installment($rate, $principal, $term, $method, $every);
+        if (!is_finite($installment_amount) || $installment_amount <= 0) {
+            $empty['reason'] = 'incomplete';
+            return $empty;
+        }
+        $interest = $this->totalInterest($rate, $principal, $term, $installment_amount, $method, $every);
+        if (!is_finite($interest)) {
+            $empty['reason'] = 'incomplete';
+            $empty['installment_amount'] = $installment_amount;
+            return $empty;
+        }
+
+        $schedule = $this->create_repayment_schedule(
+            $installment_amount, $rate, $term, date('Y-m-d'), $principal, $LID, $method, $every
+        );
+        if (!is_array($schedule) || count($schedule) < 1) {
+            $empty['reason'] = 'incomplete';
+            $empty['installment_amount'] = $installment_amount;
+            $empty['total_interest_amount'] = round((float) $interest, 2);
+            return $empty;
+        }
+        $overrun = $this->schedule_overrun($schedule, $principal);
+        $total_loan = round($principal + (float) $interest, 2);
+        if (empty($overrun['ok'])) {
+            $empty['reason'] = 'overrun';
+            $empty['installment_amount'] = $installment_amount;
+            $empty['total_interest_amount'] = round((float) $interest, 2);
+            $empty['total_loan'] = $total_loan;
+            $empty['overrun'] = $overrun;
+            return $empty;
+        }
+
+        return array(
+            'ok' => true,
+            'reason' => '',
+            'principal' => $principal,
+            'installment_amount' => $installment_amount,
+            'total_interest_amount' => round((float) $interest, 2),
+            'total_loan' => $total_loan,
+            'overrun' => $overrun,
+        );
+    }
+
+    /**
+     * Would the installment already stored on the contract survive the same
+     * schedule_overrun() guard Cash Disbursement uses at posting time?
+     */
+    function stored_contract_amortises($installment_amount, $rate, $term, $principal, $interest_method, $interval, $LID = 'CHK') {
+        if ((float) $principal <= 0 || (float) $term < 1 || (float) $installment_amount <= 0) {
+            return false;
+        }
+        $rules = $this->gl_schedule_params($interest_method, $interval);
+        if ($rules['interval'] !== 1 && $rules['interval'] !== 2) {
+            return false;
+        }
+        $schedule = $this->create_repayment_schedule(
+            $installment_amount,
+            $rate,
+            $term,
+            date('Y-m-d'),
+            $principal,
+            $LID,
+            $rules['interest_method'],
+            $rules['interval']
+        );
+        if (!is_array($schedule) || count($schedule) < 1) {
+            return false;
+        }
+        $overrun = $this->schedule_overrun($schedule, $principal);
+        return !empty($overrun['ok']);
+    }
+
+    /**
+     * An undisbursed loan with no schedule can still be corrected. Once it has
+     * been disbursed, or a schedule has been stored, the contract figures stay
+     * as they are. A loan locked after evaluation (edit = 1) stays locked while
+     * its stored installment still amortises, and can be saved again when it
+     * does not — that is the case that fails later at Cash Disbursement.
+     */
+    function terms_can_be_edited($disburse, $edit_flag, $schedule_rows, $stored_amortises) {
+        if ((int) $disburse === 1) {
+            return false;
+        }
+        if ((int) $schedule_rows > 0) {
+            return false;
+        }
+        if ((int) $edit_flag === 0) {
+            return true;
+        }
+        return !$stored_amortises;
+    }
+
+    /**
+     * Amounts to write when an edited loan is saved.
+     *
+     * $stored describes the contract as it is now (used only to decide whether
+     * the loan may be changed). $proposed is the product, principal and term
+     * from the form. The returned installment is always the recalculated one.
+     *
+     * @param array $stored   LID, disburse, edit, installment_amount, rate, term, principal, interest_method, interval
+     * @param int   $schedule_rows
+     * @param array $proposed rate, principal, term, interest_method, interval
+     * @return array
+     */
+    function prepare_edited_contract($stored, $schedule_rows, $proposed) {
+        $lid = isset($stored['LID']) ? $stored['LID'] : 'CHK';
+        $amortises = $this->stored_contract_amortises(
+            isset($stored['installment_amount']) ? $stored['installment_amount'] : 0,
+            isset($stored['rate']) ? $stored['rate'] : 0,
+            isset($stored['term']) ? $stored['term'] : 0,
+            isset($stored['principal']) ? $stored['principal'] : 0,
+            isset($stored['interest_method']) ? $stored['interest_method'] : 1,
+            isset($stored['interval']) ? $stored['interval'] : 1,
+            $lid
+        );
+        if (!$this->terms_can_be_edited(
+            isset($stored['disburse']) ? $stored['disburse'] : 0,
+            isset($stored['edit']) ? $stored['edit'] : 0,
+            $schedule_rows,
+            $amortises
+        )) {
+            return array(
+                'ok' => false,
+                'reason' => 'locked',
+                'amortises' => $amortises,
+            );
+        }
+
+        $quote = $this->quote_contract(
+            isset($proposed['rate']) ? $proposed['rate'] : 0,
+            isset($proposed['principal']) ? $proposed['principal'] : 0,
+            isset($proposed['term']) ? $proposed['term'] : 0,
+            isset($proposed['interest_method']) ? $proposed['interest_method'] : 1,
+            isset($proposed['interval']) ? $proposed['interval'] : 1,
+            $lid
+        );
+        $quote['amortises'] = $amortises;
+        return $quote;
+    }
+
 }

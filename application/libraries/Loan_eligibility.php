@@ -71,12 +71,27 @@ class Loan_eligibility {
             return $out;
         }
 
-        $installment_amount = $this->CI->loanbase->get_installment($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval);
-        $total_interest = $this->CI->loanbase->totalInterest($product->interest_rate, $amount, $installment, $installment_amount, $product->interest_method, $product->interval);
+        $quoted = $this->CI->loanbase->quote_contract($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval);
+        if (empty($quoted['ok'])) {
+            if (isset($quoted['reason']) && $quoted['reason'] === 'overrun' && !empty($quoted['overrun'])) {
+                $out['message'] = sprintf(
+                    lang('loan_schedule_overrun'),
+                    number_format($quoted['overrun']['total_principle'], 2),
+                    number_format(isset($quoted['principal']) ? (float) $quoted['principal'] : 0, 2)
+                );
+            } else if (isset($quoted['reason']) && $quoted['reason'] === 'zero_rate') {
+                $out['message'] = lang('loan_terms_zero_rate');
+            } else if (isset($quoted['reason']) && $quoted['reason'] === 'no_interval') {
+                $out['message'] = lang('loan_terms_no_interval');
+            } else {
+                $out['message'] = lang('loan_terms_incomplete');
+            }
+            return $out;
+        }
 
         $out['ok'] = true;
-        $out['installment_amount'] = $installment_amount;
-        $out['total_interest'] = $total_interest;
+        $out['installment_amount'] = $quoted['installment_amount'];
+        $out['total_interest'] = $quoted['total_interest_amount'];
         return $out;
     }
 

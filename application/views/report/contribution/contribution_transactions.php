@@ -62,6 +62,9 @@ $transaction = isset($transaction) ? $transaction : array();
                     $i = 1;
                     $credit = 0;
                     $debit = 0;
+                    // Batch-enrich legacy SL comments (no N+1).
+                    get_instance()->load->helper('sl_comment');
+                    $sl_comment_map = sl_comment_legacy_map($transaction);
                     foreach ($transaction as $value) {
                         $credit += floatval($value->credit);
                         $debit += floatval($value->debit);
@@ -77,7 +80,7 @@ $transaction = isset($transaction) ? $transaction : array();
                             <td style="text-align:center; padding:3px 4px; white-space:nowrap;"><?php echo format_date($dt[0], false); ?></td>
                             <td style="padding:3px 4px;"><?php echo htmlspecialchars($value->member_id); ?></td>
                             <td style="padding:3px 4px;"><?php echo htmlspecialchars($name); ?></td>
-                            <td style="padding:3px 4px;"><?php echo $particulars !== '' ? htmlspecialchars($particulars) : '&mdash;'; ?></td>
+                            <td style="padding:3px 4px;"><?php echo sl_comment_particulars_html(isset($value->system_comment) ? $value->system_comment : '', isset($value->comment) ? $value->comment : '', $sl_comment_map); ?></td>
                             <td style="padding:3px 4px;"><?php echo htmlspecialchars($value->paymethod); ?></td>
                             <td style="text-align:right; white-space:nowrap; padding:3px 4px;"><?php echo (floatval($value->debit) > 0 ? number_format($value->debit, 2) : ''); ?></td>
                             <td style="text-align:right; white-space:nowrap; padding:3px 4px;"><?php echo (floatval($value->credit) > 0 ? number_format($value->credit, 2) : ''); ?></td>

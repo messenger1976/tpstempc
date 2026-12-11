@@ -319,6 +319,9 @@ class Contribution extends CI_Controller {
         $current_balance = ($balance_row && isset($balance_row->balance)) ? (float) $balance_row->balance : 0;
 
         $transactions = $this->contribution_model->cbu_ledger_transactions($member_id, $pid);
+        // Batch-enrich legacy comments (Loan Disbursement LNxxx / Cash Disbursement CD-xxx).
+        $this->load->helper('sl_comment');
+        $comment_map = sl_comment_legacy_map($transactions);
         $rows = array();
         $running = 0;
         $total_debit = 0;
@@ -345,6 +348,9 @@ class Contribution extends CI_Controller {
             $rows[] = array(
                 'date' => isset($dt[0]) ? format_date($dt[0], FALSE) : '',
                 'description' => $description,
+                // Meaningful comment (Loan Release LN.. (Product) · LD-.. · CD-..) shown first;
+                // 'description' (DEPOSIT [CASH DISBURSEMENT]) stays as the muted type/source tag.
+                'comment' => sl_comment_rich(isset($value->comment) ? $value->comment : '', $comment_map),
                 'debit' => $debit > 0 ? number_format($debit, 2) : '',
                 'credit' => $credit > 0 ? number_format($credit, 2) : '',
                 'balance' => number_format($running, 2),

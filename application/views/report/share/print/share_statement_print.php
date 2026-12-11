@@ -60,6 +60,9 @@
                             }
                             $credit = 0;
                             $debit = 0;
+                            // Batch-enrich legacy SL comments (no N+1).
+                            get_instance()->load->helper('sl_comment');
+                            $sl_comment_map = sl_comment_legacy_map($transaction);
                             foreach ($transaction as $key => $value) {
                                 $dt = explode(' ', $value->createdon);
                                 if ($value->debit > 0) {
@@ -74,7 +77,7 @@
                                 ?>
                                 <tr>
                                     <td style="text-align: center;"><?php echo format_date($dt[0], FALSE); ?></td>
-                                    <td><?php echo $value->system_comment . ' [' . $value->paymethod . ']'; ?></td>
+                                    <td><?php echo sl_comment_particulars_html($value->system_comment . ' [' . $value->paymethod . ']', isset($value->comment) ? $value->comment : '', $sl_comment_map); ?></td>
                                     <td style="text-align: right;"><?php echo ($value->debit > 0 ? number_format($value->debit, 2) : ''); ?></td>
                                     <td style="text-align: right;"><?php echo ($value->credit > 0 ? number_format($value->credit, 2) : ''); ?></td>
                                     <td style="text-align: right;"><?php echo number_format($value->share_no, 2); ?></td>

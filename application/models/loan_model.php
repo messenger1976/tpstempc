@@ -2565,7 +2565,7 @@ class Loan_Model extends CI_Model {
             $this->db->update('loan_waiver_log', array('journal_entry_id' => (int) $journal_entry_id));
         }
 
-        $subledger = $this->post_disbursement_deduction_subledgers($LID, $loaninfo, $line_items, $pay_date, $payment_method);
+        $subledger = $this->post_disbursement_deduction_subledgers($LID, $loaninfo, $line_items, $pay_date, $payment_method, (int) $cash_disbursement_id);
         if (empty($subledger['success'])) {
             $detail = !empty($subledger['message'])
                 ? $subledger['message']
@@ -2851,7 +2851,7 @@ class Loan_Model extends CI_Model {
      *
      * @return array{success:bool,message?:string}
      */
-    function post_disbursement_deduction_subledgers($LID, $loan_info, $line_items, $disburse_date, $paymethod = 'Cash') {
+    function post_disbursement_deduction_subledgers($LID, $loan_info, $line_items, $disburse_date, $paymethod = 'Cash', $cash_disbursement_id = 0) {
         if (empty($loan_info) || empty($line_items)) {
             return array('success' => true);
         }
@@ -2878,11 +2878,18 @@ class Loan_Model extends CI_Model {
             return array('success' => true);
         }
         $paymethod = $paymethod !== '' && $paymethod !== null ? $paymethod : 'Cash';
+        // Meaningful SL comment: Loan Release LN1265 (Bonus Loan) · LD-00478 · CD-14981.
+        // Void/reversal lookups use sl_comment_loan_match_sql(), which also matches
+        // the legacy "Loan Disbursement LNxxx" comment.
+        $this->load->helper('sl_comment');
+        $details = sl_comment_loan_details(array($LID), (int) $cash_disbursement_id);
+        $d = isset($details[$LID]) ? $details[$LID] : array('product' => '', 'release_no' => '', 'cd_no' => '');
+        $sl_comment = sl_comment_build_loan_release($LID, $d['product'], $d['release_no'], $d['cd_no']);
         return $this->apply_member_sl_posts(
             $decision['sl'],
             $disburse_date,
             $paymethod,
-            'Loan Disbursement ' . $LID,
+            $sl_comment,
             $LID
         );
     }
@@ -7978,9 +7985,9 @@ class Loan_Model extends CI_Model {
     function _reverse_disbursement_savings_subledgers($LID, $reason = '') {
         $pin = current_user()->PIN;
         $this->load->model('finance_model');
-        $comment = 'Loan Disbursement ' . $LID;
+        $this->load->helper('sl_comment');
         $rows = $this->db->where('PIN', $pin)
-            ->where('comment', $comment)
+            ->where(sl_comment_loan_match_sql($this->db, $LID), NULL, FALSE)
             ->where('system_comment', 'LOAN DISBURSEMENT DEDUCTION')
             ->where_in('trans_type', array('CR', 'DR'))
             ->order_by('id', 'ASC')
@@ -8053,9 +8060,9 @@ class Loan_Model extends CI_Model {
     function _reverse_disbursement_share_subledgers($LID, $reason = '') {
         $pin = current_user()->PIN;
         $this->load->model('share_model');
-        $comment = 'Loan Disbursement ' . $LID;
+        $this->load->helper('sl_comment');
         $rows = $this->db->where('PIN', $pin)
-            ->where('comment', $comment)
+            ->where(sl_comment_loan_match_sql($this->db, $LID), NULL, FALSE)
             ->where('trans_type', 'CR')
             ->order_by('id', 'DESC')
             ->get('share_transaction')

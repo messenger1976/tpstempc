@@ -634,6 +634,8 @@ class Report_Saving extends CI_Controller {
             $row++;
         }
         
+        $this->load->helper('sl_comment');
+        $sl_comment_map = sl_comment_legacy_map($transaction);
         foreach ($transaction as $value) {
             $dt = explode(' ', $value->trans_date);
             if ($value->debit > 0) {
@@ -646,7 +648,7 @@ class Report_Saving extends CI_Controller {
             
             // Write data to cells
             $sheet->setCellValue('A' . $row, format_date($dt[0], FALSE));
-            $sheet->setCellValue('B' . $row, $value->system_comment . ' [' . $value->paymethod . '] ' . $value->comment);
+            $sheet->setCellValue('B' . $row, $value->system_comment . ' [' . $value->paymethod . '] ' . sl_comment_rich($value->comment, $sl_comment_map));
             $sheet->setCellValue('C' . $row, $value->debit > 0 ? number_format($value->debit, 2) : '');
             $sheet->setCellValue('D' . $row, $value->credit > 0 ? number_format($value->credit, 2) : '');
             $sheet->setCellValue('E' . $row, number_format($balance, 2));
@@ -832,6 +834,8 @@ class Report_Saving extends CI_Controller {
             $row++;
         }
 
+        $this->load->helper('sl_comment');
+        $sl_comment_map = sl_comment_legacy_map($transaction);
         foreach ($transaction as $value) {
             $dt = explode(' ', $value->trans_date);
             if ($value->debit > 0) {
@@ -843,7 +847,7 @@ class Report_Saving extends CI_Controller {
             }
 
             $sheet->setCellValue('A' . $row, format_date($dt[0], FALSE));
-            $sheet->setCellValue('B' . $row, $value->system_comment . ' [' . $value->paymethod . '] ' . $value->comment);
+            $sheet->setCellValue('B' . $row, $value->system_comment . ' [' . $value->paymethod . '] ' . sl_comment_rich($value->comment, $sl_comment_map));
             $sheet->setCellValue('C' . $row, $value->debit > 0 ? number_format($value->debit, 2) : '');
             $sheet->setCellValue('D' . $row, $value->credit > 0 ? number_format($value->credit, 2) : '');
             $sheet->setCellValue('E' . $row, number_format($balance, 2));
@@ -1102,6 +1106,8 @@ class Report_Saving extends CI_Controller {
             $row++;
         }
         
+        $this->load->helper('sl_comment');
+        $sl_comment_map = sl_comment_legacy_map($transaction);
         foreach ($transaction as $value) {
             $dt = explode(' ', $value->trans_date);
             if ($value->debit > 0) {
@@ -1114,7 +1120,7 @@ class Report_Saving extends CI_Controller {
             
             // Write data to cells
             $sheet->setCellValue('A' . $row, format_date($dt[0], FALSE));
-            $sheet->setCellValue('B' . $row, $value->system_comment . ' [' . $value->paymethod . '] ' . $value->comment);
+            $sheet->setCellValue('B' . $row, $value->system_comment . ' [' . $value->paymethod . '] ' . sl_comment_rich($value->comment, $sl_comment_map));
             $sheet->setCellValue('C' . $row, $value->debit > 0 ? number_format($value->debit, 2) : '');
             $sheet->setCellValue('D' . $row, $value->credit > 0 ? number_format($value->credit, 2) : '');
             $sheet->setCellValue('E' . $row, number_format($balance, 2));

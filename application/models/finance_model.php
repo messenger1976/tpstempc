@@ -424,7 +424,18 @@ class Finance_Model extends CI_Model {
             // sub-ledgers. Other cash disbursements post them here, in this
             // same transaction, and only for lines the guard accepted.
             if (empty($cd_sl_guard['finalize_loan_release']) && !empty($cd_sl_guard['decision']['sl'])) {
-                $sl_comment = 'Cash Disbursement ' . (!empty($cd_sl_guard['disburse_no']) ? $cd_sl_guard['disburse_no'] : (int) $entry->reference_id);
+                // Meaningful SL comment: Cash Disbursement CD-15400 · <description>.
+                $this->load->helper('sl_comment');
+                $sl_cd_no = !empty($cd_sl_guard['disburse_no']) ? $cd_sl_guard['disburse_no'] : (string) (int) $entry->reference_id;
+                $sl_cd_row = $this->cash_disbursement_model->get_cash_disbursement((int) $entry->reference_id);
+                $sl_cd_text = '';
+                if ($sl_cd_row) {
+                    $sl_cd_text = trim((string) (isset($sl_cd_row->description) ? $sl_cd_row->description : ''));
+                    if ($sl_cd_text === '') {
+                        $sl_cd_text = trim((string) (isset($sl_cd_row->paid_to) ? $sl_cd_row->paid_to : ''));
+                    }
+                }
+                $sl_comment = sl_comment_build_cash_disbursement($sl_cd_no, $sl_cd_text);
                 $sl_result = $this->loan_model->apply_member_sl_posts(
                     $cd_sl_guard['decision']['sl'],
                     $entry_date,

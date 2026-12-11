@@ -129,6 +129,9 @@ $request_url = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? 'https:
                     <?php if (!$embed) { ?><td></td><?php } ?>
                 </tr>
                 <?php
+                // Batch-enrich legacy SL comments (no N+1).
+                get_instance()->load->helper('sl_comment');
+                $sl_comment_map = sl_comment_legacy_map($transaction);
                 foreach ($transaction as $value) {
                     $dt = explode(' ', $value->trans_date);
                     if ($value->debit > 0) {
@@ -142,7 +145,7 @@ $request_url = (isset($_SERVER['HTTPS']) && $_SERVER['HTTPS'] === 'on' ? 'https:
                     ?>
                     <tr>
                         <td style="text-align:center; padding:3px 4px; white-space:nowrap;"><?php echo format_date($dt[0], false); ?></td>
-                        <td style="padding:3px 4px;"><?php echo htmlspecialchars($desc); ?></td>
+                        <td style="padding:3px 4px;"><?php echo sl_comment_particulars_html($value->system_comment, isset($value->comment) ? $value->comment : '', $sl_comment_map); ?></td>
                         <td style="padding:3px 4px;"><?php echo htmlspecialchars($value->paymethod); ?></td>
                         <td style="text-align:right; white-space:nowrap; padding:3px 4px;"><?php echo ($value->debit > 0 ? number_format($value->debit, 2) : ''); ?></td>
                         <td style="text-align:right; white-space:nowrap; padding:3px 4px;"><?php echo ($value->credit > 0 ? number_format($value->credit, 2) : ''); ?></td>

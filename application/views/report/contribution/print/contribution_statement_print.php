@@ -111,6 +111,9 @@ if (!empty($company->logo)) {
             </tr>
             <?php
         } else {
+            // Batch-enrich legacy SL comments (no N+1).
+            get_instance()->load->helper('sl_comment');
+            $sl_comment_map = sl_comment_legacy_map($transaction);
             foreach ($transaction as $value) {
                 $dt = explode(' ', $value->createdon);
                 $row_debit = floatval($value->debit);
@@ -129,7 +132,7 @@ if (!empty($company->logo)) {
                 ?>
                 <tr>
                     <td style="text-align:center; padding:2px 3px;"><?php echo format_date($dt[0], false); ?></td>
-                    <td style="padding:2px 3px;"><?php echo $particulars !== '' ? htmlspecialchars($particulars) : '&mdash;'; ?></td>
+                    <td style="padding:2px 3px;"><?php echo sl_comment_particulars_html(isset($value->system_comment) ? $value->system_comment : '', isset($value->comment) ? $value->comment : '', $sl_comment_map); ?></td>
                     <td style="padding:2px 3px;"><?php echo htmlspecialchars(isset($value->paymethod) ? $value->paymethod : ''); ?></td>
                     <td style="text-align:right; padding:2px 3px;"><?php echo ($row_debit > 0 ? number_format($row_debit, 2) : ''); ?></td>
                     <td style="text-align:right; padding:2px 3px;"><?php echo ($row_credit > 0 ? number_format($row_credit, 2) : ''); ?></td>

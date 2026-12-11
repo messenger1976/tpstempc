@@ -79,6 +79,9 @@ $ledger_url = function ($account) use ($link_cat, $id) {
                     $i = 1;
                     $credit = 0;
                     $debit = 0;
+                    // Batch-enrich legacy SL comments (no N+1).
+                    get_instance()->load->helper('sl_comment');
+                    $sl_comment_map = sl_comment_legacy_map($transaction);
                     foreach ($transaction as $value) {
                         $credit += floatval($value->credit);
                         $debit += floatval($value->debit);
@@ -109,7 +112,7 @@ $ledger_url = function ($account) use ($link_cat, $id) {
                                 </a>
                             </td>
                             <td style="padding:3px 4px;"><?php echo htmlspecialchars($acct_name); ?></td>
-                            <td style="padding:3px 4px;"><?php echo $particulars !== '' ? htmlspecialchars($particulars) : '&mdash;'; ?></td>
+                            <td style="padding:3px 4px;"><?php echo sl_comment_particulars_html(isset($value->system_comment) ? $value->system_comment : '', isset($value->comment) ? $value->comment : '', $sl_comment_map); ?></td>
                             <td style="padding:3px 4px;"><?php echo htmlspecialchars($value->paymethod); ?></td>
                             <td style="text-align:right; white-space:nowrap; padding:3px 4px;"><?php echo (floatval($value->debit) > 0 ? number_format($value->debit, 2) : ''); ?></td>
                             <td style="text-align:right; white-space:nowrap; padding:3px 4px;"><?php echo (floatval($value->credit) > 0 ? number_format($value->credit, 2) : ''); ?></td>

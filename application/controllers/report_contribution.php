@@ -539,13 +539,15 @@ class Report_Contribution extends CI_Controller {
         $i = 1;
         $total_debit = 0;
         $total_credit = 0;
+        $this->load->helper('sl_comment');
+        $sl_comment_map = sl_comment_legacy_map($transaction);
         foreach ($transaction as $value) {
             $dt = explode(' ', $value->createdon);
             $trans_date = isset($dt[0]) ? format_date($dt[0], false) : '';
             $member_name = trim(preg_replace('/\s+/', ' ', !empty($value->member_name) ? $value->member_name : ''));
             $particulars = trim(isset($value->system_comment) ? $value->system_comment : '');
             if (!empty($value->comment)) {
-                $particulars .= ($particulars !== '' ? ' — ' : '') . $value->comment;
+                $particulars .= ($particulars !== '' ? ' — ' : '') . sl_comment_rich($value->comment, $sl_comment_map);
             }
             $row_debit = floatval($value->debit);
             $row_credit = floatval($value->credit);

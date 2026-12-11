@@ -631,6 +631,17 @@
         return null;
     }
 
+    // Meaningful comment first; transaction type / source (DEPOSIT [CASH DISBURSEMENT]) as a muted line.
+    function renderParticulars(row) {
+        var comment = (row.comment || '').replace(/^\s+|\s+$/g, '');
+        var tag = row.description || '';
+        if (comment === '' || comment.toLowerCase() === String(tag).toLowerCase()) {
+            return escapeHtml(tag);
+        }
+        return '<div>' + escapeHtml(comment) + '</div>' +
+            '<div style="font-size:11px;color:#888;">' + escapeHtml(tag) + '</div>';
+    }
+
     function renderLedger(response, pid, memberId, name) {
         show('cbu-ledger-loading', false);
 
@@ -653,7 +664,7 @@
             for (var i = 0; i < rows.length; i++) {
                 html += '<tr>' +
                     '<td style="text-align:center;">' + escapeHtml(rows[i].date) + '</td>' +
-                    '<td>' + escapeHtml(rows[i].description) + '</td>' +
+                    '<td>' + renderParticulars(rows[i]) + '</td>' +
                     '<td style="text-align:right;">' + escapeHtml(rows[i].debit) + '</td>' +
                     '<td style="text-align:right;">' + escapeHtml(rows[i].credit) + '</td>' +
                     '<td style="text-align:right;">' + escapeHtml(rows[i].balance) + '</td>' +

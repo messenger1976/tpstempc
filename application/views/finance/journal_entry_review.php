@@ -1,4 +1,9 @@
-<?php $this->load->view('loan/list_page_styles'); ?>
+<?php
+$this->load->helper('journal_review');
+$jer_cols = journal_review_column_indexes();
+$jer_footer = journal_review_footer_layout();
+$this->load->view('loan/list_page_styles');
+?>
 <link href="<?php echo base_url(); ?>assets/css/plugins/dataTables/datatables.min.css" rel="stylesheet">
 
 <?php
@@ -138,6 +143,9 @@ $unposted_tab_defs = array(
     text-align: right;
     font-variant-numeric: tabular-nums;
 }
+.jer-page .ref-no-cell {
+    white-space: nowrap;
+}
 .jer-page .btn-primary {
     background: #1ab394;
     border-color: #1ab394;
@@ -215,7 +223,7 @@ $unposted_tab_defs = array(
             <div class="filter-row jer-filter-row" id="jerFilterBar">
                 <div class="filter-field search-field">
                     <label for="jerSearch">Search</label>
-                    <input type="text" class="form-control" id="jerSearch" name="jer_search" placeholder="Entry ID, description, source, user..." autocomplete="off"/>
+                    <input type="text" class="form-control" id="jerSearch" name="jer_search" placeholder="<?php echo htmlspecialchars(lang('journal_review_search_placeholder'), ENT_QUOTES, 'UTF-8'); ?>" autocomplete="off"/>
                 </div>
                 <div class="filter-field date-field">
                     <label for="jerDateFrom">Start Date</label>
@@ -255,8 +263,10 @@ $unposted_tab_defs = array(
                                 </th>
                                 <th>Entry ID</th>
                                 <th>Source</th>
+                                <th><?php echo lang('journal_review_ref_no'); ?></th>
                                 <th>Date</th>
                                 <th>Description</th>
+                                <th><?php echo lang('journal_review_member_name'); ?></th>
                                 <th>Created By</th>
                                 <th>Line Items</th>
                                 <th style="text-align: right;">Total Debit</th>
@@ -268,10 +278,10 @@ $unposted_tab_defs = array(
                         <tbody></tbody>
                         <tfoot>
                             <tr>
-                                <td colspan="7" style="text-align: right;"><strong>Grand Total:</strong></td>
+                                <td colspan="<?php echo (int) $jer_footer['label_colspan']; ?>" style="text-align: right;"><strong>Grand Total:</strong></td>
                                 <td id="grandTotalDebit" class="amount-cell"><strong>0.00</strong></td>
                                 <td id="grandTotalCredit" class="amount-cell"><strong>0.00</strong></td>
-                                <td colspan="2" id="grandTotalStatus"></td>
+                                <td colspan="<?php echo (int) $jer_footer['status_colspan']; ?>" id="grandTotalStatus"></td>
                             </tr>
                         </tfoot>
                     </table>
@@ -379,7 +389,7 @@ $unposted_tab_defs = array(
             serverSide: true,
             pageLength: 25,
             responsive: true,
-            order: [[3, 'desc']],
+            order: [[<?php echo (int) $jer_cols['date']; ?>, 'desc']],
             ajax: {
                 url: unpostedAjaxUrl,
                 type: 'POST',
@@ -407,9 +417,10 @@ $unposted_tab_defs = array(
                 }
             },
             columnDefs: [
-                { orderable: false, searchable: false, targets: [0, 10] },
-                { className: 'text-right amount-cell', targets: [7, 8] },
-                { className: 'text-center', targets: [6] }
+                { orderable: false, searchable: false, targets: [<?php echo (int) $jer_cols['checkbox']; ?>, <?php echo (int) $jer_cols['actions']; ?>] },
+                { className: 'ref-no-cell', targets: [<?php echo (int) $jer_cols['reference_no']; ?>] },
+                { className: 'text-right amount-cell', targets: [<?php echo (int) $jer_cols['debit']; ?>, <?php echo (int) $jer_cols['credit']; ?>] },
+                { className: 'text-center', targets: [<?php echo (int) $jer_cols['line_items']; ?>] }
             ],
             searching: false,
             dom: 'lrtip',

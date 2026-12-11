@@ -282,6 +282,9 @@ $lang['ledger_trial_balance'] = 'Trial Balance';
 
 //Journal Entry
 $lang['journalentry'] = 'Journal Entry';
+$lang['journal_review_ref_no'] = 'Ref No.';
+$lang['journal_review_member_name'] = 'Member Name';
+$lang['journal_review_search_placeholder'] = 'Entry ID, ref no., member name, description, source, user...';
 $lang['void_transactions'] = 'Void Transactions';
 $lang['gl_close_books'] = 'Close Books';
 $lang['client_account'] = 'Client Account';

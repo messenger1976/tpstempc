@@ -25,6 +25,42 @@ class Cash_disbursement_model extends CI_Model {
     }
 
     /**
+     * Member subsidiary-ledger links on cash disbursement lines and the journal
+     * rows copied from them. Also stores the payee member on the header.
+     */
+    function ensure_sl_link_columns() {
+        static $done = false;
+        if ($done) {
+            return true;
+        }
+        $item_columns = array(
+            'savings_account' => "VARCHAR(50) NULL DEFAULT NULL",
+            'link_type' => "VARCHAR(20) NULL DEFAULT NULL",
+            'member_pid' => "VARCHAR(50) NULL DEFAULT NULL",
+            'member_id' => "VARCHAR(50) NULL DEFAULT NULL",
+        );
+        foreach (array('cash_disbursement_items', 'journal_entry_items') as $table) {
+            if (!$this->db->table_exists($table)) {
+                continue;
+            }
+            foreach ($item_columns as $col => $definition) {
+                if (!$this->db->query("SHOW COLUMNS FROM `" . $table . "` LIKE '" . $this->db->escape_str($col) . "'")->row()) {
+                    $this->db->query("ALTER TABLE `" . $table . "` ADD COLUMN `$col` $definition");
+                }
+            }
+        }
+        if ($this->db->table_exists('cash_disbursements')) {
+            foreach (array('member_pid', 'member_id') as $col) {
+                if (!$this->db->query("SHOW COLUMNS FROM cash_disbursements LIKE '" . $this->db->escape_str($col) . "'")->row()) {
+                    $this->db->query("ALTER TABLE cash_disbursements ADD COLUMN `$col` VARCHAR(50) NULL DEFAULT NULL");
+                }
+            }
+        }
+        $done = true;
+        return true;
+    }
+
+    /**
      * Get all cash disbursements
      */
     function get_cash_disbursements($id = null, $disburse_no = null, $date_from = null, $date_to = null) {
@@ -67,6 +103,7 @@ class Cash_disbursement_model extends CI_Model {
      * Get disbursement items/line items (with debit/credit like journal entry)
      */
     function get_disburse_items($disburse_id) {
+        $this->ensure_sl_link_columns();
         $pin = current_user()->PIN;
         $has_debit = $this->db->query("SHOW COLUMNS FROM cash_disbursement_items LIKE 'debit'")->row();
         $has_credit = $this->db->query("SHOW COLUMNS FROM cash_disbursement_items LIKE 'credit'")->row();
@@ -132,6 +169,7 @@ class Cash_disbursement_model extends CI_Model {
      */
     function create_cash_disbursement($disburse_data, $line_items) {
         $this->ensure_loan_release_columns();
+        $this->ensure_sl_link_columns();
         // Start transaction
         $this->db->trans_start();
         
@@ -166,6 +204,7 @@ class Cash_disbursement_model extends CI_Model {
                 );
                 if (isset($item['debit'])) $row['debit'] = $item['debit'];
                 if (isset($item['credit'])) $row['credit'] = $item['credit'];
+                $this->_copy_sl_link_columns($row, $item, 'cash_disbursement_items');
                 $this->db->insert('cash_disbursement_items', $row);
             }
         }
@@ -198,6 +237,7 @@ class Cash_disbursement_model extends CI_Model {
         $id = (int) $id;
         $pin = current_user()->PIN;
         $this->ensure_loan_release_columns();
+        $this->ensure_sl_link_columns();
         if ($id <= 0) {
             return false;
         }
@@ -219,7 +259,7 @@ class Cash_disbursement_model extends CI_Model {
 
         // Update remaining disbursement header fields (payment_method already done above)
         $existing = $this->get_cash_disbursement($id);
-        $allowed = array('disburse_no', 'disburse_date', 'paid_to', 'paid_to_type', 'cheque_no', 'bank_name', 'description', 'total_amount', 'cancelled', 'updated_at', 'loan_release_lid');
+        $allowed = array('disburse_no', 'disburse_date', 'paid_to', 'paid_to_type', 'cheque_no', 'bank_name', 'description', 'total_amount', 'cancelled', 'updated_at', 'loan_release_lid', 'member_pid', 'member_id');
         $set_parts = array();
         $params = array();
         foreach ($allowed as $col) {
@@ -257,6 +297,7 @@ class Cash_disbursement_model extends CI_Model {
                 );
                 if (isset($item['debit'])) $row['debit'] = $item['debit'];
                 if (isset($item['credit'])) $row['credit'] = $item['credit'];
+                $this->_copy_sl_link_columns($row, $item, 'cash_disbursement_items');
                 $this->db->insert('cash_disbursement_items', $row);
             }
         }
@@ -570,6 +611,7 @@ class Cash_disbursement_model extends CI_Model {
             );
             if ($items_table_has_description) $insert_item['description'] = $line_desc;
             if ($items_table_has_reference_type) $insert_item['reference_type'] = 'cash_disbursement';
+            $this->_copy_sl_link_columns($insert_item, $item, 'journal_entry_items');
             $this->db->insert('journal_entry_items', $insert_item);
         }
         
@@ -644,6 +686,7 @@ class Cash_disbursement_model extends CI_Model {
             if ($has_ref) {
                 $row['reference_type'] = 'cash_disbursement';
             }
+            $this->_copy_sl_link_columns($row, $item, 'journal_entry_items');
             $this->db->insert('journal_entry_items', $row);
         }
         log_message('error', 'repair_missing_journal_entry_items: rebuilt items for journal_entry ' . $journal_id . ' (cash_disbursement ' . $disburse_id . ')');
@@ -867,5 +910,298 @@ class Cash_disbursement_model extends CI_Model {
             }
         }
         return $details;
+    }
+
+    /**
+     * Copy savings / CBU / share link columns when the table has them.
+     *
+     * @param array $row
+     * @param array|object $item
+     * @param string $table
+     */
+    private function _copy_sl_link_columns(&$row, $item, $table) {
+        if (is_object($item)) {
+            $item = get_object_vars($item);
+        }
+        if (!is_array($item) || !$this->db->table_exists($table)) {
+            return;
+        }
+        foreach (array('savings_account', 'link_type', 'member_pid', 'member_id') as $col) {
+            if (!$this->db->query("SHOW COLUMNS FROM `" . $table . "` LIKE '" . $this->db->escape_str($col) . "'")->row()) {
+                continue;
+            }
+            $value = isset($item[$col]) ? trim((string) $item[$col]) : '';
+            $row[$col] = ($value === '') ? null : $value;
+        }
+    }
+
+    /**
+     * Chart accounts that post to a member or loan subsidiary ledger.
+     *
+     * @return array
+     */
+    function sl_catalog() {
+        $this->load->helper('cash_disbursement_sl');
+        $this->load->model('finance_model');
+        $this->load->model('setting_model');
+        $cbu = '';
+        $global = $this->setting_model->global_contribution_info();
+        if ($global && !empty($global->capital_build_up_account)) {
+            $cbu = trim((string) $global->capital_build_up_account);
+        }
+        return cd_sl_catalog(
+            $this->finance_model->savings_coa_list(),
+            $cbu,
+            cd_sl_share_accounts(),
+            $this->finance_model->loan_receivable_coa_list()
+        );
+    }
+
+    /**
+     * Catalog shaped for the cash disbursement line editor.
+     *
+     * @return array
+     */
+    function sl_catalog_for_form() {
+        $catalog = $this->sl_catalog();
+        return array(
+            'savings' => $catalog['savings'],
+            'cbu' => $catalog['cbu'],
+            'share' => $catalog['share'],
+            'loan' => $catalog['loan_receivable'],
+        );
+    }
+
+    /**
+     * Active savings, CBU, and share position for one member.
+     *
+     * @param string $pid
+     * @param string $member_id
+     * @param string $lid loan id used when pid is still blank
+     * @return array
+     */
+    function member_sl_state($pid, $member_id, $lid = '') {
+        $this->load->helper('cash_disbursement_sl');
+        $this->load->model('finance_model');
+        $pin = current_user()->PIN;
+        $pid = trim((string) $pid);
+        $member_id = trim((string) $member_id);
+        $lid = trim((string) $lid);
+        if ($pid === '' && $lid !== '') {
+            $loan = $this->db->query(
+                'SELECT PID, member_id FROM loan_contract WHERE LID = ? AND PIN = ? LIMIT 1',
+                array($lid, $pin)
+            )->row();
+            if ($loan) {
+                $pid = trim((string) $loan->PID);
+                if ($member_id === '' && isset($loan->member_id)) {
+                    $member_id = trim((string) $loan->member_id);
+                }
+            }
+        }
+        $name = '';
+        if ($pid !== '') {
+            $member = $this->db->query(
+                'SELECT firstname, middlename, lastname FROM members WHERE PID = ? AND PIN = ? LIMIT 1',
+                array($pid, $pin)
+            )->row();
+            if ($member) {
+                $name = trim(preg_replace('/\s+/', ' ', trim((string) $member->firstname . ' ' . (isset($member->middlename) ? $member->middlename : '') . ' ' . (isset($member->lastname) ? $member->lastname : ''))));
+            }
+        }
+        $savings_by_coa = array();
+        if ($pid !== '') {
+            foreach ($this->finance_model->savings_member_account_list() as $sa) {
+                if ((string) $sa->PID !== (string) $pid) {
+                    continue;
+                }
+                if ($member_id !== '' && isset($sa->member_id) && trim((string) $sa->member_id) !== '' && trim((string) $sa->member_id) !== $member_id) {
+                    continue;
+                }
+                $coa = isset($sa->coa_account) ? trim((string) $sa->coa_account) : '';
+                if ($coa === '') {
+                    continue;
+                }
+                if (!isset($savings_by_coa[$coa])) {
+                    $savings_by_coa[$coa] = array();
+                }
+                $type_name = !empty($sa->account_type_name) ? trim((string) $sa->account_type_name) : 'Savings';
+                $label = $type_name . ' — ' . $sa->account;
+                if (!empty($sa->old_members_acct)) {
+                    $label = $type_name . ' — ' . $sa->old_members_acct . ' (' . $sa->account . ')';
+                }
+                $label .= ' — ' . number_format((float) $sa->balance, 2);
+                $savings_by_coa[$coa][] = array(
+                    'account' => (string) $sa->account,
+                    'label' => $label,
+                );
+            }
+        }
+        $cbu_open = false;
+        if ($pid !== '' && $this->db->table_exists('contribution_settings')) {
+            $cbu_row = $this->db->query(
+                'SELECT id FROM contribution_settings WHERE PIN = ? AND PID = ? LIMIT 1',
+                array($pin, $pid)
+            )->row();
+            $cbu_open = (bool) $cbu_row;
+        }
+        $share_configured = false;
+        $share_balance = 0.0;
+        $this->load->model('setting_model');
+        $share_setup = $this->setting_model->share_setting_info();
+        if ($share_setup && isset($share_setup->amount) && (float) $share_setup->amount > 0) {
+            $share_configured = true;
+        }
+        if ($pid !== '' && $member_id !== '') {
+            $this->load->model('share_model');
+            $share_info = $this->share_model->share_member_info($pid, $member_id);
+            if ($share_info) {
+                $share_balance = (float) $share_info->amount + (float) $share_info->remainbalance;
+            }
+        }
+        $catalog = $this->sl_catalog();
+        return array(
+            'success' => true,
+            'pid' => $pid,
+            'member_id' => $member_id,
+            'name' => $name,
+            'savings_by_coa' => empty($savings_by_coa) ? new stdClass() : $savings_by_coa,
+            'cbu_open' => $cbu_open,
+            'cbu_account' => $catalog['cbu'],
+            'share_configured' => $share_configured,
+            'share_balance' => round($share_balance, 2),
+        );
+    }
+
+    /**
+     * Pure posting decision for these lines and this member.
+     *
+     * @return array
+     */
+    function evaluate_member_lines($lines, $pid, $member_id, $is_loan_release, $is_reversal = false, $already_posted = false, $member_name = '', $cancelled = false) {
+        $this->load->helper('cash_disbursement_sl');
+        $state = $this->member_sl_state($pid, $member_id, '');
+        if (trim((string) $member_name) !== '') {
+            $state['name'] = trim((string) $member_name);
+        }
+        $savings_by_coa = $state['savings_by_coa'];
+        if (is_object($savings_by_coa)) {
+            $savings_by_coa = array();
+        }
+        $context = array(
+            'member_linked' => trim((string) $state['pid']) !== '',
+            'member_pid' => $state['pid'],
+            'member_id' => $state['member_id'],
+            'member_name' => $state['name'],
+            'is_loan_release' => (bool) $is_loan_release,
+            'is_reversal' => (bool) $is_reversal,
+            'cancelled' => (bool) $cancelled,
+            'savings_by_coa' => $savings_by_coa,
+            'cbu_open' => !empty($state['cbu_open']),
+            'share_configured' => !empty($state['share_configured']),
+            'share_balance' => isset($state['share_balance']) ? (float) $state['share_balance'] : 0,
+        );
+        return cd_sl_posting_decision($already_posted, $lines, $this->sl_catalog(), $context);
+    }
+
+    /**
+     * Block general-ledger posting when a subsidiary-ledger line is not linked.
+     * Does not insert anything.
+     *
+     * @param int $disburse_id
+     * @param array $journal_lines
+     * @param bool $is_reversal
+     * @return array
+     */
+    function guard_disbursement_sl($disburse_id, $journal_lines, $is_reversal = false) {
+        $this->load->helper('cash_disbursement_sl');
+        $this->ensure_sl_link_columns();
+        $disburse = $this->get_cash_disbursement($disburse_id);
+        if (!$disburse) {
+            return array(
+                'ok' => false,
+                'message' => 'Cash disbursement was not found. The General Ledger was not posted.',
+                'lines' => array(),
+                'decision' => array('action' => 'block', 'sl' => array(), 'lines' => array()),
+                'finalize_loan_release' => false,
+                'lid' => '',
+                'paymethod' => 'Cash',
+                'disburse_no' => '',
+            );
+        }
+        $pin = current_user()->PIN;
+        $lid = !empty($disburse->loan_release_lid) ? trim((string) $disburse->loan_release_lid) : '';
+        $pid = !empty($disburse->member_pid) ? trim((string) $disburse->member_pid) : '';
+        $mid = !empty($disburse->member_id) ? trim((string) $disburse->member_id) : '';
+        if ($lid !== '') {
+            $loan = $this->db->query(
+                'SELECT PID, member_id FROM loan_contract WHERE LID = ? AND PIN = ? LIMIT 1',
+                array($lid, $pin)
+            )->row();
+            if ($loan) {
+                $pid = trim((string) $loan->PID);
+                $mid = isset($loan->member_id) ? trim((string) $loan->member_id) : $mid;
+            }
+        }
+        $cd_lines = array();
+        foreach ($this->get_disburse_items($disburse_id) as $it) {
+            $cd_lines[] = array(
+                'account' => $it->account,
+                'debit' => isset($it->debit) ? (float) $it->debit : 0,
+                'credit' => isset($it->credit) ? (float) $it->credit : 0,
+                'description' => isset($it->description) ? $it->description : '',
+                'savings_account' => isset($it->savings_account) ? $it->savings_account : '',
+                'link_type' => isset($it->link_type) ? $it->link_type : '',
+                'member_pid' => isset($it->member_pid) ? $it->member_pid : '',
+                'member_id' => isset($it->member_id) ? $it->member_id : '',
+            );
+        }
+        $loan_lines = array();
+        if ($lid !== '') {
+            $this->load->model('loan_model');
+            $loan_lines = $this->loan_model->get_disbursement_gl_items($lid, $pin);
+        }
+        $merged = cd_sl_overlay_links($journal_lines, $loan_lines);
+        $merged = cd_sl_overlay_links($merged, $cd_lines);
+        $name = isset($disburse->paid_to) ? (string) $disburse->paid_to : '';
+        $draft_release = false;
+        if (!$is_reversal && $lid !== '' && empty($disburse->cancelled)) {
+            $this->load->model('loan_model');
+            $this->loan_model->ensure_release_workflow_columns();
+            $release = $this->db->where('PIN', $pin)
+                ->where('cash_disbursement_id', (int) $disburse_id)
+                ->where('release_status', 'draft')
+                ->get('loan_contract_disburse')
+                ->row();
+            $draft_release = (bool) $release;
+        }
+        // Loan receivable lines are allowed only when release finalization will
+        // update the loan subsidiary ledger (or when reversing an old voucher).
+        $decision = $this->evaluate_member_lines(
+            $merged,
+            $pid,
+            $mid,
+            $draft_release || $is_reversal,
+            $is_reversal,
+            false,
+            $name,
+            !empty($disburse->cancelled)
+        );
+        $ok = ($decision['action'] !== 'block');
+        $message = '';
+        if (!$ok && !empty($decision['errors'])) {
+            $message = implode(' ', $decision['errors']);
+        }
+        $finalize = $ok && $draft_release;
+        return array(
+            'ok' => $ok,
+            'message' => $message,
+            'lines' => isset($decision['lines']) ? $decision['lines'] : array(),
+            'decision' => $decision,
+            'finalize_loan_release' => $finalize,
+            'lid' => $lid,
+            'paymethod' => !empty($disburse->payment_method) ? $disburse->payment_method : 'Cash',
+            'disburse_no' => isset($disburse->disburse_no) ? $disburse->disburse_no : '',
+        );
     }
 }

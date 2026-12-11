@@ -54,6 +54,10 @@ class Finance_Model extends CI_Model {
                 $journal_id = 10;
             }
         }
+        if (isset($entry->reference_type) && $entry->reference_type === 'cash_disbursement') {
+            $this->load->model('cash_disbursement_model');
+            $this->cash_disbursement_model->ensure_sl_link_columns();
+        }
         $has_journal_id = $this->db->query("SHOW COLUMNS FROM journal_entry_items LIKE 'journal_id'")->row();
         $has_entry_id = $this->db->query("SHOW COLUMNS FROM journal_entry_items LIKE 'entry_id'")->row();
         $link_col = $has_journal_id ? 'journal_id' : ($has_entry_id ? 'entry_id' : null);
@@ -71,6 +75,11 @@ class Finance_Model extends CI_Model {
         }
         if ($has_amount_col) {
             $select_fields .= ', amount';
+        }
+        foreach (array('savings_account', 'link_type', 'member_pid', 'member_id') as $link_col_name) {
+            if ($this->db->query("SHOW COLUMNS FROM journal_entry_items LIKE '" . $this->db->escape_str($link_col_name) . "'")->row()) {
+                $select_fields .= ', ' . $link_col_name;
+            }
         }
         $ref_type = isset($entry->reference_type) ? $entry->reference_type : null;
         $where_extra = ($has_ref_type_col && $ref_type) ? ' AND (reference_type = ? OR reference_type IS NULL)' : '';
@@ -198,15 +207,7 @@ class Finance_Model extends CI_Model {
                                 $d = isset($item->debit) ? floatval($item->debit) : (isset($item->amount) ? floatval($item->amount) : 0);
                                 $c = isset($item->credit) ? floatval($item->credit) : 0;
                                 if (empty($item->account) || ($d <= 0 && $c <= 0)) continue;
-                                if ($has_ref_type_col && $has_desc) {
-                                    $this->db->query('INSERT INTO journal_entry_items (' . $link_col . ', reference_type, account, debit, credit, description, PIN) VALUES (?, ?, ?, ?, ?, ?, ?)', array($journal_entry_id, 'cash_disbursement', $item->account, $d, $c, isset($item->description) ? $item->description : '', $pin));
-                                } elseif ($has_ref_type_col) {
-                                    $this->db->query('INSERT INTO journal_entry_items (' . $link_col . ', reference_type, account, debit, credit, PIN) VALUES (?, ?, ?, ?, ?, ?)', array($journal_entry_id, 'cash_disbursement', $item->account, $d, $c, $pin));
-                                } elseif ($has_desc) {
-                                    $this->db->query('INSERT INTO journal_entry_items (' . $link_col . ', account, debit, credit, description, PIN) VALUES (?, ?, ?, ?, ?, ?)', array($journal_entry_id, $item->account, $d, $c, isset($item->description) ? $item->description : '', $pin));
-                                } else {
-                                    $this->db->query('INSERT INTO journal_entry_items (' . $link_col . ', account, debit, credit, PIN) VALUES (?, ?, ?, ?, ?)', array($journal_entry_id, $item->account, $d, $c, $pin));
-                                }
+                                $this->_insert_journal_item_row($link_col, $journal_entry_id, $item->account, $d, $c, isset($item->description) ? $item->description : '', $pin, 'cash_disbursement', $item);
                             }
                             $params = array($journal_entry_id);
                             if ($has_ref_type_col && $ref_type) $params[] = $ref_type;
@@ -342,6 +343,23 @@ class Finance_Model extends CI_Model {
                 return false;
             }
         }
+        $cd_sl_guard = null;
+        if (!empty($entry->reference_type) && $entry->reference_type === 'cash_disbursement' && !empty($entry->reference_id)) {
+            $this->load->model('cash_disbursement_model');
+            $this->load->model('loan_model');
+            $this->loan_model->ensure_disbursement_gl_savings_column();
+            $cd_sl_guard = $this->cash_disbursement_model->guard_disbursement_sl(
+                (int) $entry->reference_id,
+                $line_items,
+                !empty($entry->voids_entryid)
+            );
+            if (empty($cd_sl_guard['ok'])) {
+                $this->last_post_error = !empty($cd_sl_guard['message'])
+                    ? $cd_sl_guard['message']
+                    : 'Subsidiary ledger link is missing. The General Ledger was not posted.';
+                return false;
+            }
+        }
         $this->db->trans_start();
         $ledger_entry = array('date' => $entry_date, 'PIN' => $pin);
         $this->db->insert('general_ledger_entry', $ledger_entry);
@@ -381,6 +399,9 @@ class Finance_Model extends CI_Model {
         }
         if (!empty($entry->reference_type) && $entry->reference_type === 'cash_disbursement' && !empty($entry->reference_id)) {
             $this->load->model('loan_model');
+            if (!empty($cd_sl_guard['finalize_loan_release']) && !empty($cd_sl_guard['lid']) && !empty($cd_sl_guard['lines'])) {
+                $this->loan_model->save_disbursement_gl_items($cd_sl_guard['lid'], $pin, $cd_sl_guard['lines']);
+            }
             $finalize = $this->loan_model->finalize_release_payout_by_cash_disbursement((int) $entry->reference_id, $journal_entry_id, $entry_date);
             if (is_array($finalize) && empty($finalize['success'])) {
                 $this->last_post_error = !empty($finalize['message'])
@@ -398,6 +419,28 @@ class Finance_Model extends CI_Model {
                 $this->db->trans_rollback();
                 $this->void_journal_posting_to_gl($journal_entry_id, 'journal_entry');
                 return false;
+            }
+            // Loan-release finalization already posted savings, CBU, and share
+            // sub-ledgers. Other cash disbursements post them here, in this
+            // same transaction, and only for lines the guard accepted.
+            if (empty($cd_sl_guard['finalize_loan_release']) && !empty($cd_sl_guard['decision']['sl'])) {
+                $sl_comment = 'Cash Disbursement ' . (!empty($cd_sl_guard['disburse_no']) ? $cd_sl_guard['disburse_no'] : (int) $entry->reference_id);
+                $sl_result = $this->loan_model->apply_member_sl_posts(
+                    $cd_sl_guard['decision']['sl'],
+                    $entry_date,
+                    !empty($cd_sl_guard['paymethod']) ? $cd_sl_guard['paymethod'] : 'Cash',
+                    $sl_comment,
+                    !empty($cd_sl_guard['disburse_no']) ? $cd_sl_guard['disburse_no'] : ''
+                );
+                if (empty($sl_result['success'])) {
+                    $this->last_post_error = !empty($sl_result['message'])
+                        ? $sl_result['message']
+                        : 'Failed to post the member subsidiary ledger.';
+                    log_message('error', 'post_journal_entry_to_general_ledger: subsidiary ledger failed for cash_disbursement ' . (int) $entry->reference_id . ' — ' . $this->last_post_error);
+                    $this->db->trans_rollback();
+                    $this->void_journal_posting_to_gl($journal_entry_id, 'journal_entry');
+                    return false;
+                }
             }
         }
         if (!empty($entry->reference_type) && $entry->reference_type === 'cash_receipt' && !empty($entry->reference_id) && empty($entry->voids_entryid)) {
@@ -438,6 +481,41 @@ class Finance_Model extends CI_Model {
             return false;
         }
         return true;
+    }
+
+    /**
+     * Insert one journal_entry_items row, including subsidiary-ledger link columns.
+     *
+     * @param array|object|null $link_source
+     * @return bool
+     */
+    private function _insert_journal_item_row($link_col, $journal_id, $account, $debit, $credit, $description, $pin, $reference_type, $link_source = null) {
+        $row = array(
+            $link_col => $journal_id,
+            'account' => $account,
+            'debit' => $debit,
+            'credit' => $credit,
+            'PIN' => $pin,
+        );
+        if ($this->db->query("SHOW COLUMNS FROM journal_entry_items LIKE 'description'")->row()) {
+            $row['description'] = $description;
+        }
+        if ($reference_type && $this->db->query("SHOW COLUMNS FROM journal_entry_items LIKE 'reference_type'")->row()) {
+            $row['reference_type'] = $reference_type;
+        }
+        if (is_object($link_source)) {
+            $link_source = get_object_vars($link_source);
+        }
+        if (is_array($link_source)) {
+            foreach (array('savings_account', 'link_type', 'member_pid', 'member_id') as $col) {
+                if (!$this->db->query("SHOW COLUMNS FROM journal_entry_items LIKE '" . $this->db->escape_str($col) . "'")->row()) {
+                    continue;
+                }
+                $value = isset($link_source[$col]) ? trim((string) $link_source[$col]) : '';
+                $row[$col] = ($value === '') ? null : $value;
+            }
+        }
+        return (bool) $this->db->insert('journal_entry_items', $row);
     }
 
     /**
@@ -1778,6 +1856,10 @@ class Finance_Model extends CI_Model {
         if (!$entry) {
             return array('success' => false, 'message' => 'Journal entry not found.');
         }
+        if (!empty($entry->reference_type) && $entry->reference_type === 'cash_disbursement') {
+            $this->load->model('cash_disbursement_model');
+            $this->cash_disbursement_model->ensure_sl_link_columns();
+        }
         if (!empty($entry->reference_type) && $entry->reference_type === 'cash_disbursement' && !empty($entry->reference_id)) {
             $this->load->model('cash_disbursement_model');
             $this->load->model('loan_model');
@@ -1920,6 +2002,14 @@ class Finance_Model extends CI_Model {
             if ($has_ref_type && $ref_type) {
                 $row['reference_type'] = $ref_type;
             }
+            foreach (array('savings_account', 'link_type', 'member_pid', 'member_id') as $link_col_name) {
+                if (!$this->db->query("SHOW COLUMNS FROM journal_entry_items LIKE '" . $this->db->escape_str($link_col_name) . "'")->row()) {
+                    continue;
+                }
+                if (isset($item->$link_col_name) && trim((string) $item->$link_col_name) !== '') {
+                    $row[$link_col_name] = trim((string) $item->$link_col_name);
+                }
+            }
             if ($this->db->insert('journal_entry_items', $row)) {
                 $inserted++;
             }
@@ -1966,6 +2056,11 @@ class Finance_Model extends CI_Model {
             $select = 'account, debit, credit';
             if ($this->db->query("SHOW COLUMNS FROM journal_entry_items LIKE 'description'")->row()) {
                 $select .= ', description';
+            }
+            foreach (array('savings_account', 'link_type', 'member_pid', 'member_id') as $link_col_name) {
+                if ($this->db->query("SHOW COLUMNS FROM journal_entry_items LIKE '" . $this->db->escape_str($link_col_name) . "'")->row()) {
+                    $select .= ', ' . $link_col_name;
+                }
             }
             $items = $this->db->query(
                 "SELECT {$select} FROM journal_entry_items WHERE {$link_col} = ? ORDER BY id ASC",

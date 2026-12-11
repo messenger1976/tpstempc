@@ -183,6 +183,7 @@ $lang['cash_disbursement_release_not_found'] = 'No pending loan release found fo
 $lang['loan_release_loan'] = 'Loan Release';
 $lang['cash_disbursement_loan_release_required'] = 'Please select a pending loan release.';
 $lang['cash_disbursement_no_pending_releases'] = 'No Loan Release Pending records found.';
+$lang['cash_disbursement_sl_link'] = 'Member subsidiary ledger';
 
 // Loan beginning balances (referenced in finance views)
 $lang['loan_beginning_balance_list'] = 'Loan Beginning Balances';

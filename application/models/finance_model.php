@@ -2324,6 +2324,92 @@ class Finance_Model extends CI_Model {
     }
 
     /**
+     * Column names for one table, cached for this request. Unknown tables return none.
+     *
+     * @param string $table
+     * @return array map of column name => true
+     */
+    private function _journal_review_column_set($table) {
+        static $cache = array();
+        $allowed = array(
+            'general_journal',
+            'general_journal_entry',
+            'cash_disbursements',
+            'cash_receipts',
+            'members',
+            'loan_contract',
+            'members_account',
+        );
+        if (!in_array($table, $allowed, true)) {
+            return array();
+        }
+        if (isset($cache[$table])) {
+            return $cache[$table];
+        }
+        if (!$this->db->table_exists($table)) {
+            $cache[$table] = array();
+            return $cache[$table];
+        }
+        $cols = array();
+        $q = $this->db->query('SHOW COLUMNS FROM `' . $table . '`');
+        if ($q) {
+            foreach ($q->result() as $row) {
+                if (isset($row->Field)) {
+                    $cols[$row->Field] = true;
+                }
+            }
+        }
+        $cache[$table] = $cols;
+        return $cols;
+    }
+
+    /**
+     * Which optional columns the review-list joins are allowed to use.
+     *
+     * @return array
+     */
+    private function _journal_review_schema_flags() {
+        $gj_line = $this->_journal_review_column_set('general_journal');
+        $gje = $this->_journal_review_column_set('general_journal_entry');
+        $cd = $this->_journal_review_column_set('cash_disbursements');
+        $cr = $this->_journal_review_column_set('cash_receipts');
+        $members = $this->_journal_review_column_set('members');
+        $loans = $this->_journal_review_column_set('loan_contract');
+        $savings = $this->_journal_review_column_set('members_account');
+
+        $members_ok = isset($members['id'], $members['PID'], $members['PIN'], $members['firstname'], $members['lastname']);
+        $loans_ok = isset($loans['LID'], $loans['PID'], $loans['PIN']);
+        $savings_ok = isset($savings['account'], $savings['PIN'], $savings['RFID']);
+
+        return array(
+            'gj_reference_no' => isset($gje['reference_no']),
+            'gj_document_no' => isset($gje['document_no']),
+            'gj_line_id' => isset($gj_line['id']),
+            'gj_pin' => isset($gj_line['PIN']),
+            'gj_pid' => isset($gj_line['PID']),
+            'gj_lid' => isset($gj_line['LID']),
+            'gj_savings' => isset($gj_line['savings_account']),
+            'gj_member_id' => isset($gj_line['member_id']),
+            'members' => $members_ok,
+            'members_member_id' => $members_ok && isset($members['member_id']),
+            'members_middlename' => $members_ok && isset($members['middlename']),
+            'loan_contract' => $loans_ok,
+            'members_account' => $savings_ok,
+            'cash_disbursements' => isset($cd['id'], $cd['PIN']),
+            'cd_disburse_no' => isset($cd['disburse_no']),
+            'cd_paid_to' => isset($cd['paid_to']),
+            'cd_paid_to_type' => isset($cd['paid_to_type']),
+            'cd_loan_release_lid' => isset($cd['loan_release_lid']),
+            'cash_receipts' => isset($cr['id'], $cr['PIN']),
+            'cr_receipt_no' => isset($cr['receipt_no']),
+            'cr_received_from' => isset($cr['received_from']),
+            'cr_received_from_type' => isset($cr['received_from_type']),
+            'cr_loan_repayment_lid' => isset($cr['loan_repayment_lid']),
+            'cr_loan_release_lid' => isset($cr['loan_release_lid']),
+        );
+    }
+
+    /**
      * Server-side DataTables feed for unposted journal entries on the review page.
      *
      * @param int    $start
@@ -2335,9 +2421,15 @@ class Finance_Model extends CI_Model {
      * @return array draw, recordsTotal, recordsFiltered, data rows, grand totals
      */
     function get_unposted_journal_review_datatable($start, $length, $search, $order_column_index, $order_dir, $source_filter = 'all', $date_from = '', $date_to = '') {
+        $this->load->helper('journal_review');
         $pin = current_user()->PIN;
-        $has_pin_col = $this->db->query("SHOW COLUMNS FROM general_journal LIKE 'PIN'")->row();
-        $gj_pin_cond = $has_pin_col ? ' AND gj.PIN = gje.PIN' : '';
+        $flags = $this->_journal_review_schema_flags();
+        $gj_pin_cond = !empty($flags['gj_pin']) ? ' AND gj.PIN = gje.PIN' : '';
+        $jv_ref_sql = journal_review_sql_jv_reference($flags);
+        $jv_alt_sql = journal_review_sql_jv_alt_reference($flags);
+        $jv_member = journal_review_sql_jv_member($flags);
+        $crcd_ref_sql = journal_review_sql_crcd_reference($flags);
+        $crcd_member = journal_review_sql_crcd_member($flags);
 
         $allowed_sources = array('general_journal', 'cash_receipt', 'cash_disbursement');
         $source_filter = strtolower(trim((string) $source_filter));
@@ -2368,9 +2460,13 @@ class Finance_Model extends CI_Model {
                     (SELECT COUNT(*) FROM general_journal gj WHERE gj.entryid = gje.id{$gj_pin_cond}) AS line_count,
                     (SELECT COALESCE(SUM(COALESCE(gj.debit, 0)), 0) FROM general_journal gj WHERE gj.entryid = gje.id{$gj_pin_cond}) AS total_debit,
                     (SELECT COALESCE(SUM(COALESCE(gj.credit, 0)), 0) FROM general_journal gj WHERE gj.entryid = gje.id{$gj_pin_cond}) AS total_credit,
-                    0 AS is_posted
+                    0 AS is_posted,
+                    {$jv_ref_sql} AS reference_no,
+                    {$jv_member['select']} AS member_name,
+                    {$jv_alt_sql} AS alt_reference
                 FROM general_journal_entry gje
                 LEFT JOIN general_ledger gl ON gl.refferenceID = gje.id AND gl.fromtable = 'general_journal' AND gl.PIN = gje.PIN
+                {$jv_member['joins']}
                 WHERE gl.id IS NULL AND gje.PIN = ?";
             $bind[] = $pin;
         }
@@ -2436,9 +2532,13 @@ class Finance_Model extends CI_Model {
                         WHEN 'cash_disbursement' THEN {$disburse_credit_sql}
                         ELSE 0
                     END AS total_credit,
-                    0 AS is_posted
+                    0 AS is_posted,
+                    {$crcd_ref_sql} AS reference_no,
+                    {$crcd_member['select']} AS member_name,
+                    '' AS alt_reference
                 FROM journal_entry je
                 LEFT JOIN general_ledger gl ON gl.refferenceID = je.id AND gl.fromtable = 'journal_entry' AND gl.PIN = je.PIN
+                {$crcd_member['joins']}
                 WHERE je.PIN = ?
                     AND je.reference_type IN ({$ref_placeholders})
                     AND gl.id IS NULL";
@@ -2465,15 +2565,9 @@ class Finance_Model extends CI_Model {
         $filter_bind = array();
         if ($search !== '') {
             $like = '%' . $this->db->escape_like_str($search) . '%';
-            $filter_sql .= " AND (
-                CAST(entryid AS CHAR) LIKE ?
-                OR description LIKE ?
-                OR entry_source LIKE ?
-                OR DATE_FORMAT(entrydate, '%b %d, %Y') LIKE ?
-                OR DATE_FORMAT(entrydate, '%Y-%m-%d') LIKE ?
-                OR createdby IN (SELECT id FROM users WHERE username LIKE ?)
-            )";
-            $filter_bind = array_merge($filter_bind, array($like, $like, $like, $like, $like, $like));
+            $search_sql = journal_review_search_filter_sql();
+            $filter_sql .= $search_sql;
+            $filter_bind = array_merge($filter_bind, array_fill(0, substr_count($search_sql, '?'), $like));
         }
         if ($date_from !== '') {
             $filter_sql .= ' AND DATE(entrydate) >= ?';
@@ -2484,23 +2578,8 @@ class Finance_Model extends CI_Model {
             $filter_bind[] = $date_to;
         }
 
-        $order_map = array(
-            1 => 'entryid',
-            2 => 'entry_source',
-            3 => 'entrydate',
-            4 => 'description',
-            5 => 'createdby',
-            6 => 'line_count',
-            7 => 'total_debit',
-            8 => 'total_credit',
-            9 => 'total_debit',
-        );
-        $order_col = isset($order_map[$order_column_index]) ? $order_map[$order_column_index] : 'entrydate';
-        $allowed_order_cols = array('entryid', 'entry_source', 'entrydate', 'description', 'createdby', 'line_count', 'total_debit', 'total_credit');
-        if (!in_array($order_col, $allowed_order_cols, true)) {
-            $order_col = 'entrydate';
-        }
-        $order_dir = strtoupper($order_dir) === 'ASC' ? 'ASC' : 'DESC';
+        $order_col = journal_review_order_sql_column($order_column_index);
+        $order_dir = journal_review_order_direction($order_dir);
 
         $count_total_q = $this->db->query("SELECT COUNT(*) AS cnt FROM ({$union_sql}) AS u", $bind);
         if ($count_total_q === false) {

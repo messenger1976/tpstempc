@@ -768,6 +768,7 @@ class Finance extends CI_Controller {
 
     // Journal Entry Review and Approval
     function journal_entry_review() {
+        $this->load->helper('journal_review');
         $this->data['title'] = 'Journal Entry Review & Approval';
         
         if (!has_role(6, 'Review_journal_entry')) {
@@ -910,7 +911,9 @@ class Finance extends CI_Controller {
         if ($date_to !== '' && !preg_match('/^\d{4}-\d{2}-\d{2}$/', $date_to)) {
             $date_to = '';
         }
-        $order_column_index = 3;
+        $this->load->helper('journal_review');
+        $review_cols = journal_review_column_indexes();
+        $order_column_index = (int) $review_cols['date'];
         $order_dir = 'desc';
         $order = $this->input->post('order');
         if (is_array($order) && isset($order[0]['column'])) {
@@ -1012,12 +1015,17 @@ class Finance extends CI_Controller {
         }
         $actions .= '</div>';
 
+        $reference_no = isset($entry->reference_no) ? $entry->reference_no : '';
+        $member_name = isset($entry->member_name) ? $entry->member_name : '';
+
         return array(
             $checkbox,
             (int) $entry->entryid,
             '<span class="status-pill source">' . htmlspecialchars($source_label, ENT_QUOTES, 'UTF-8') . '</span>',
+            journal_review_html_text_or_dash($reference_no),
             date('M d, Y', strtotime($entry->entrydate)),
             htmlspecialchars($entry->description, ENT_QUOTES, 'UTF-8'),
+            journal_review_html_text_or_dash($member_name),
             htmlspecialchars($entry->created_by_name, ENT_QUOTES, 'UTF-8'),
             isset($entry->line_count) ? (int) $entry->line_count : 0,
             number_format($entry_debit, 2),

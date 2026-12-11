@@ -324,29 +324,24 @@ class Cash_disbursement extends CI_Controller {
             $line_items = array();
             $total_debit = 0;
             $total_credit = 0;
+            $posted_lines = array();
             if (!$cancelled) {
                 $accounts = $this->input->post('account');
                 $debits = $this->input->post('debit');
                 $credits = $this->input->post('credit');
-                $line_descriptions = $this->input->post('line_description');
                 if (is_array($accounts)) {
                     foreach ($accounts as $key => $account) {
                         $debit = isset($debits[$key]) ? floatval(str_replace(',', '', $debits[$key])) : 0;
                         $credit = isset($credits[$key]) ? floatval(str_replace(',', '', $credits[$key])) : 0;
                         if (!empty($account) && ($debit > 0 || $credit > 0)) {
-                            $line_items[] = array(
-                                'account' => $account,
-                                'debit' => $debit,
-                                'credit' => $credit,
-                                'amount' => $debit + $credit,
-                                'description' => isset($line_descriptions[$key]) ? $line_descriptions[$key] : ''
-                            );
+                            $line_items[] = $this->_cd_posted_line($key, $account, $debit, $credit);
                             $total_debit += $debit;
                             $total_credit += $credit;
                         }
                     }
                 }
             }
+            $posted_lines = $line_items;
             if (!$cancelled && $paid_to_type === 'loan_release') {
                 if ($loan_release_lid === '') {
                     $this->data['warning'] = lang('cash_disbursement_loan_release_required');
@@ -395,6 +390,10 @@ class Cash_disbursement extends CI_Controller {
                                     'credit' => $credit,
                                     'amount' => $debit + $credit,
                                     'description' => isset($item['description']) ? $item['description'] : '',
+                                    'savings_account' => isset($item['savings_account']) ? $item['savings_account'] : '',
+                                    'link_type' => isset($item['link_type']) ? $item['link_type'] : '',
+                                    'member_pid' => isset($item['member_pid']) ? $item['member_pid'] : '',
+                                    'member_id' => isset($item['member_id']) ? $item['member_id'] : '',
                                 );
                                 $total_debit += $debit;
                                 $total_credit += $credit;
@@ -404,6 +403,20 @@ class Cash_disbursement extends CI_Controller {
                             $disburse_data['description'] = 'Loan Release ' . $loan_release_lid;
                         }
                     }
+                }
+            }
+            if (!$cancelled && !empty($posted_lines)) {
+                $this->load->helper('cash_disbursement_sl');
+                $line_items = cd_sl_overlay_links($line_items, $posted_lines);
+            }
+            if (empty($this->data['warning'])) {
+                list($sl_error, $prepared_lines, $member_pid, $member_id) = $this->_cd_apply_sl($line_items, $paid_to_type, $loan_release_lid, $cancelled);
+                if ($sl_error !== '') {
+                    $this->data['warning'] = $sl_error;
+                } else {
+                    $line_items = $prepared_lines;
+                    $disburse_data['member_pid'] = $member_pid !== '' ? $member_pid : null;
+                    $disburse_data['member_id'] = $member_id !== '' ? $member_id : null;
                 }
             }
             $disburse_data['total_amount'] = max($total_debit, $total_credit);
@@ -426,6 +439,11 @@ class Cash_disbursement extends CI_Controller {
         $this->data['account_list'] = $this->finance_model->account_chart_by_accounttype();
         $this->data['selected_release_lid'] = set_value('loan_release_lid');
         $this->data['selected_paid_to_type'] = set_value('paid_to_type');
+        list($form_pid, $form_mid) = $this->_cd_member_ids(
+            $this->_normalize_paid_to_type($this->data['selected_paid_to_type']),
+            trim((string) $this->data['selected_release_lid'])
+        );
+        $this->_cd_assign_sl_form($form_pid, $form_mid);
 
         $this->data['content'] = 'cash_disbursement/cash_disbursement_form';
         $this->load->view('template', $this->data);
@@ -551,20 +569,12 @@ class Cash_disbursement extends CI_Controller {
                 $accounts = $this->input->post('account');
                 $debits = $this->input->post('debit');
                 $credits = $this->input->post('credit');
-                $line_descriptions = $this->input->post('line_description');
-                
                 if (is_array($accounts)) {
                     foreach ($accounts as $key => $account) {
                         $debit = isset($debits[$key]) ? floatval(str_replace(',', '', $debits[$key])) : 0;
                         $credit = isset($credits[$key]) ? floatval(str_replace(',', '', $credits[$key])) : 0;
                         if (!empty($account) && ($debit > 0 || $credit > 0)) {
-                            $line_items[] = array(
-                                'account' => $account,
-                                'debit' => $debit,
-                                'credit' => $credit,
-                                'amount' => $debit + $credit,
-                                'description' => isset($line_descriptions[$key]) ? $line_descriptions[$key] : ''
-                            );
+                            $line_items[] = $this->_cd_posted_line($key, $account, $debit, $credit);
                             $total_debit += $debit;
                             $total_credit += $credit;
                         }
@@ -585,8 +595,20 @@ class Cash_disbursement extends CI_Controller {
                         $this->data['warning'] = lang('loan_waiver_pending_block');
                         $can_save = false;
                     } else {
-                        // Keep cashier edits: do not rebuild lines from the loan release worksheet.
-                        // Sync the edited CD lines back to the release draft so they stay aligned.
+                        // Keep cashier edits. Subsidiary-ledger links are synced after validation.
+                    }
+                }
+            }
+            if ($can_save && empty($this->data['warning'])) {
+                list($sl_error, $prepared_lines, $member_pid, $member_id) = $this->_cd_apply_sl($line_items, $paid_to_type, $loan_release_lid, $cancelled);
+                if ($sl_error !== '') {
+                    $this->data['warning'] = $sl_error;
+                    $can_save = false;
+                } else {
+                    $line_items = $prepared_lines;
+                    $disburse_data['member_pid'] = $member_pid !== '' ? $member_pid : null;
+                    $disburse_data['member_id'] = $member_id !== '' ? $member_id : null;
+                    if (!$cancelled && $paid_to_type === 'loan_release' && $loan_release_lid !== '') {
                         $this->loan_model->save_disbursement_gl_items(
                             $loan_release_lid,
                             current_user()->PIN,
@@ -615,6 +637,13 @@ class Cash_disbursement extends CI_Controller {
         $this->data['line_items'] = $this->cash_disbursement_model->get_line_items_for_edit($id);
         $this->data['selected_release_lid'] = set_value('loan_release_lid', !empty($disburse->loan_release_lid) ? $disburse->loan_release_lid : '');
         $this->data['selected_paid_to_type'] = set_value('paid_to_type', $this->_resolve_paid_to_type($disburse));
+        list($form_pid, $form_mid) = $this->_cd_member_ids(
+            $this->_normalize_paid_to_type($this->data['selected_paid_to_type']),
+            trim((string) $this->data['selected_release_lid']),
+            !empty($disburse->member_pid) ? $disburse->member_pid : '',
+            !empty($disburse->member_id) ? $disburse->member_id : ''
+        );
+        $this->_cd_assign_sl_form($form_pid, $form_mid);
         
         // Get account list for dropdown
         $this->data['account_list'] = $this->finance_model->account_chart_by_accounttype();
@@ -806,6 +835,13 @@ class Cash_disbursement extends CI_Controller {
      * Search members for cash disbursement form (paid_to)
      * Returns JSON response with member data
      */
+    function member_sl_options() {
+        $pid = trim((string) $this->input->get('pid'));
+        $member_id = trim((string) $this->input->get('member_id'));
+        $lid = trim((string) $this->input->get('lid'));
+        echo json_encode($this->cash_disbursement_model->member_sl_state($pid, $member_id, $lid));
+    }
+
     function search_member() {
         $key = trim($this->input->get('key'));
         $limit = 20;
@@ -982,6 +1018,82 @@ class Cash_disbursement extends CI_Controller {
             return 'miscellaneous';
         }
         return $type;
+    }
+
+    private function _cd_posted_line($key, $account, $debit, $credit) {
+        $descriptions = $this->input->post('line_description');
+        $savings = $this->input->post('savings_account');
+        $links = $this->input->post('link_type');
+        $pids = $this->input->post('line_member_pid');
+        $mids = $this->input->post('line_member_id');
+        return array(
+            'account' => $account,
+            'debit' => $debit,
+            'credit' => $credit,
+            'amount' => $debit + $credit,
+            'description' => (is_array($descriptions) && isset($descriptions[$key])) ? $descriptions[$key] : '',
+            'savings_account' => (is_array($savings) && isset($savings[$key])) ? trim((string) $savings[$key]) : '',
+            'link_type' => (is_array($links) && isset($links[$key])) ? trim((string) $links[$key]) : '',
+            'member_pid' => (is_array($pids) && isset($pids[$key])) ? trim((string) $pids[$key]) : '',
+            'member_id' => (is_array($mids) && isset($mids[$key])) ? trim((string) $mids[$key]) : '',
+        );
+    }
+
+    private function _cd_member_ids($paid_to_type, $loan_release_lid, $fallback_pid = '', $fallback_mid = '') {
+        $pid = trim((string) $this->input->post('member_pid'));
+        $mid = trim((string) $this->input->post('member_id'));
+        if ($pid === '' && trim((string) $fallback_pid) !== '') {
+            $pid = trim((string) $fallback_pid);
+            $mid = trim((string) $fallback_mid);
+        }
+        if ($paid_to_type === 'loan_release' && trim((string) $loan_release_lid) !== '') {
+            $loan = $this->db->query(
+                'SELECT PID, member_id FROM loan_contract WHERE LID = ? AND PIN = ? LIMIT 1',
+                array(trim((string) $loan_release_lid), current_user()->PIN)
+            )->row();
+            if ($loan) {
+                $pid = trim((string) $loan->PID);
+                $mid = isset($loan->member_id) ? trim((string) $loan->member_id) : $mid;
+            }
+        }
+        return array($pid, $mid);
+    }
+
+    /**
+     * @return array error message, prepared lines, member pid, member id
+     */
+    private function _cd_apply_sl($line_items, $paid_to_type, $loan_release_lid, $cancelled) {
+        list($pid, $mid) = $this->_cd_member_ids($paid_to_type, $loan_release_lid);
+        if ($cancelled) {
+            return array('', $line_items, $pid, $mid);
+        }
+        $is_loan = ($paid_to_type === 'loan_release' && trim((string) $loan_release_lid) !== '');
+        $name = trim((string) $this->input->post('paid_to'));
+        $decision = $this->cash_disbursement_model->evaluate_member_lines(
+            $line_items,
+            $pid,
+            $mid,
+            $is_loan,
+            false,
+            false,
+            $name,
+            false
+        );
+        if ($decision['action'] === 'block') {
+            $message = !empty($decision['errors'])
+                ? implode(' ', $decision['errors'])
+                : 'Subsidiary ledger link is missing.';
+            return array($message, $line_items, $pid, $mid);
+        }
+        $prepared = isset($decision['lines']) ? $decision['lines'] : $line_items;
+        return array('', $prepared, $pid, $mid);
+    }
+
+    private function _cd_assign_sl_form($pid, $member_id) {
+        $this->data['selected_member_pid'] = $pid;
+        $this->data['selected_member_id'] = $member_id;
+        $this->data['sl_catalog'] = $this->cash_disbursement_model->sl_catalog_for_form();
+        $this->data['sl_state'] = $this->cash_disbursement_model->member_sl_state($pid, $member_id, '');
     }
 
     private function _resolve_paid_to_type($disburse) {

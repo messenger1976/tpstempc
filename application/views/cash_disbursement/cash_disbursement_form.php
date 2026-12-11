@@ -235,6 +235,9 @@ $paid_to_types = array(
     padding: 12px 14px;
 }
 .cd-create-page .cancelled-box .checkbox { margin: 0; }
+.sl-link-wrap { margin-top: 6px; }
+.sl-link-wrap .control-label { font-size: 11px; margin-bottom: 2px; display: block; }
+.sl-link-note { margin-top: 4px; margin-bottom: 0; font-size: 12px; font-weight: 600; }
 </style>
 
 <select id="coaOptionsSource" style="display:none;">
@@ -332,8 +335,8 @@ $paid_to_types = array(
                                 </div>
                             </div>
                             <input type="hidden" name="paid_to" id="paid_to" value="<?php echo htmlspecialchars(set_value('paid_to'), ENT_QUOTES, 'UTF-8'); ?>"/>
-                            <input type="hidden" name="member_pid" id="member_pid" value=""/>
-                            <input type="hidden" name="member_id" id="member_id" value=""/>
+                            <input type="hidden" name="member_pid" id="member_pid" value="<?php echo htmlspecialchars(isset($selected_member_pid) ? $selected_member_pid : '', ENT_QUOTES, 'UTF-8'); ?>"/>
+                            <input type="hidden" name="member_id" id="member_id" value="<?php echo htmlspecialchars(isset($selected_member_id) ? $selected_member_id : '', ENT_QUOTES, 'UTF-8'); ?>"/>
                             <?php echo form_error('paid_to'); ?>
                         </div>
                     </div>
@@ -456,6 +459,7 @@ $paid_to_types = array(
                             </td>
                             <td>
                                 <input type="text" name="line_description[]" class="form-control"/>
+                                <?php $this->load->view('cash_disbursement/partials/sl_link_fields'); ?>
                             </td>
                             <td class="amount-cell">
                                 <input type="number" step="0.01" min="0" name="debit[]" class="form-control debit-input" placeholder="0.00"/>
@@ -521,6 +525,10 @@ $paid_to_types = array(
         var $ = window.jQuery;
         function boot(){
             var releaseCache = {};
+            var slCatalog = <?php echo json_encode(isset($sl_catalog) ? $sl_catalog : array('savings' => array(), 'cbu' => '', 'share' => array(), 'loan' => array())); ?>;
+            var slState = <?php echo json_encode(isset($sl_state) ? $sl_state : array('success' => true, 'pid' => '', 'member_id' => '', 'name' => '', 'savings_by_coa' => new stdClass(), 'cbu_open' => false, 'share_configured' => false, 'share_balance' => 0)); ?>;
+            var slOptionsUrl = <?php echo json_encode(site_url(current_lang() . '/cash_disbursement/member_sl_options')); ?>;
+            <?php $this->load->view('cash_disbursement/partials/sl_link_js'); ?>
 
             function ensureSelect2(cb){
                 if ($.fn.select2) { cb(); return; }
@@ -586,16 +594,17 @@ $paid_to_types = array(
                 return $tmp.html();
             }
 
-            function addLineRow(account, debit, credit, desc) {
+            function addLineRow(account, debit, credit, desc, savingsAccount) {
                 var html = '<tr class="line-item">' +
                     '<td><select class="form-control account-select" name="account[]">' + makeAccountSelectHtml(account || '') + '</select></td>' +
-                    '<td><input type="text" name="line_description[]" class="form-control" value="' + String(desc || '').replace(/"/g, '&quot;') + '"/></td>' +
+                    '<td><input type="text" name="line_description[]" class="form-control" value="' + String(desc || '').replace(/"/g, '&quot;') + '"/>' + cdSlLinkHtml(savingsAccount || '') + '</td>' +
                     '<td class="amount-cell"><input type="number" step="0.01" min="0" name="debit[]" class="form-control debit-input" value="' + (debit || '') + '" placeholder="0.00"/></td>' +
                     '<td class="amount-cell"><input type="number" step="0.01" min="0" name="credit[]" class="form-control credit-input" value="' + (credit || '') + '" placeholder="0.00"/></td>' +
                     '<td><button type="button" class="btn btn-danger btn-xs remove-line" title="<?php echo addslashes(lang('delete')); ?>"><i class="fa fa-trash"></i></button></td></tr>';
                 var $row = $(html);
                 $('#lineItemsTable tbody').append($row);
                 initAccountSelect($row.find('.account-select'));
+                cdSlSyncRow($row);
                 updateRemoveButtons();
                 calculateTotals();
                 return $row;
@@ -685,11 +694,13 @@ $paid_to_types = array(
                 if (!keepMiscText) {
                     $('#to_the_order_of').val('');
                 }
+                slState = { success: true, pid: '', member_id: '', name: '', savings_by_coa: {}, cbu_open: false, share_configured: false, share_balance: 0 };
                 renderLinkedRelease(null);
                 if (linesFromRelease) {
                     resetLineItems();
                     linesFromRelease = false;
                 }
+                cdSlSyncAll();
             }
 
             function resetLineItems() {
@@ -871,13 +882,16 @@ $paid_to_types = array(
 
             $(document).on('click', '.select-payee-member', function(){
                 var name = $(this).data('fullname') || '';
+                var pid = $(this).data('pid') || '';
+                var memberId = $(this).data('member-id') || '';
                 $('#paid_to').val(name);
-                $('#member_pid').val($(this).data('pid') || '');
-                $('#member_id').val($(this).data('member-id') || '');
+                $('#member_pid').val(pid);
+                $('#member_id').val(memberId);
                 $('#loan_release_lid').val('');
                 renderLinkedRelease(null);
                 setSelectedPayeeLabel(name);
                 $('#paidToSearchResults').html('');
+                cdSlLoadMember(pid, memberId, '', function(){ cdSlSyncAll(); });
             });
 
             $(document).on('click', '.select-payee-name', function(){
@@ -889,6 +903,8 @@ $paid_to_types = array(
                 renderLinkedRelease(null);
                 setSelectedPayeeLabel(name);
                 $('#paidToSearchResults').html('');
+                slState = { success: true, pid: '', member_id: '', name: '', savings_by_coa: {}, cbu_open: false, share_configured: false, share_balance: 0 };
+                cdSlSyncAll();
             });
 
             $(document).on('click', '.select-loan-release', function(){
@@ -912,8 +928,10 @@ $paid_to_types = array(
                     $('textarea[name="description"]').val('Loan Release ' + (release.LID || ''));
                 }
                 renderLinkedRelease(release);
-                populateReleaseLines(release.line_items || []);
-                linesFromRelease = true;
+                cdSlLoadMember(release.PID || '', release.member_id || '', release.LID || '', function(){
+                    populateReleaseLines(release.line_items || []);
+                    linesFromRelease = true;
+                });
             });
 
             function renderLinkedRelease(release){
@@ -942,7 +960,7 @@ $paid_to_types = array(
                 });
                 $('#lineItemsTable tbody').empty();
                 $.each(items, function(i, item){
-                    addLineRow(item.account || '', item.debit || '', item.credit || '', item.description || '');
+                    addLineRow(item.account || '', item.debit || '', item.credit || '', item.description || '', item.savings_account || '');
                 });
             }
 
@@ -1023,6 +1041,12 @@ $paid_to_types = array(
                 }
                 if ($('#cancelled').is(':checked')) {
                     return true;
+                }
+                var slError = cdSlFirstError();
+                if (slError) {
+                    alert(slError);
+                    e.preventDefault();
+                    return false;
                 }
                 var totalDebit = 0, totalCredit = 0, hasItems = false;
                 $('.debit-input').each(function(){ totalDebit += parseFloat($(this).val()) || 0; });

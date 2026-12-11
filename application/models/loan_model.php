@@ -926,8 +926,20 @@ class Loan_Model extends CI_Model {
         if (!$this->db->table_exists('loan_disbursement_gl_items')) {
             return;
         }
-        if (!$this->db->query("SHOW COLUMNS FROM loan_disbursement_gl_items LIKE 'savings_account'")->row()) {
-            $this->db->query("ALTER TABLE loan_disbursement_gl_items ADD COLUMN savings_account VARCHAR(50) NULL DEFAULT NULL AFTER description");
+        $columns = array(
+            'savings_account' => "VARCHAR(50) NULL DEFAULT NULL",
+            'link_type' => "VARCHAR(20) NULL DEFAULT NULL",
+            'member_pid' => "VARCHAR(50) NULL DEFAULT NULL",
+            'member_id' => "VARCHAR(50) NULL DEFAULT NULL",
+        );
+        foreach ($columns as $col => $definition) {
+            if (!$this->db->query("SHOW COLUMNS FROM loan_disbursement_gl_items LIKE '" . $this->db->escape_str($col) . "'")->row()) {
+                $after = '';
+                if ($col === 'savings_account' && $this->db->query("SHOW COLUMNS FROM loan_disbursement_gl_items LIKE 'description'")->row()) {
+                    $after = ' AFTER description';
+                }
+                $this->db->query("ALTER TABLE loan_disbursement_gl_items ADD COLUMN `$col` $definition" . $after);
+            }
         }
     }
 
@@ -940,23 +952,25 @@ class Loan_Model extends CI_Model {
             return true;
         }
         $this->ensure_disbursement_gl_savings_column();
+        $this->load->helper('cash_disbursement_sl');
         $this->db->delete('loan_disbursement_gl_items', array('LID' => $LID, 'PIN' => $pin));
-        foreach ($line_items as $item) {
-            $debit = isset($item['debit']) ? floatval($item['debit']) : 0;
-            $credit = isset($item['credit']) ? floatval($item['credit']) : 0;
-            if (empty($item['account']) || ($debit <= 0 && $credit <= 0)) {
-                continue;
-            }
+        $has = array();
+        foreach (array('savings_account', 'link_type', 'member_pid', 'member_id') as $col) {
+            $has[$col] = (bool) $this->db->query("SHOW COLUMNS FROM loan_disbursement_gl_items LIKE '" . $this->db->escape_str($col) . "'")->row();
+        }
+        foreach (cd_sl_loan_gl_rows($line_items) as $item) {
             $row = array(
                 'LID' => $LID,
                 'PIN' => $pin,
                 'account' => $item['account'],
-                'debit' => $debit,
-                'credit' => $credit,
-                'description' => isset($item['description']) ? $item['description'] : null,
+                'debit' => $item['debit'],
+                'credit' => $item['credit'],
+                'description' => $item['description'],
             );
-            if ($this->db->query("SHOW COLUMNS FROM loan_disbursement_gl_items LIKE 'savings_account'")->row()) {
-                $row['savings_account'] = !empty($item['savings_account']) ? trim((string) $item['savings_account']) : null;
+            foreach ($has as $col => $present) {
+                if ($present) {
+                    $row[$col] = $item[$col];
+                }
             }
             $this->db->insert('loan_disbursement_gl_items', $row);
         }
@@ -2513,6 +2527,10 @@ class Loan_Model extends CI_Model {
                     'debit' => $debit,
                     'credit' => $credit,
                     'description' => isset($it->description) ? $it->description : '',
+                    'savings_account' => isset($it->savings_account) ? $it->savings_account : '',
+                    'link_type' => isset($it->link_type) ? $it->link_type : '',
+                    'member_pid' => isset($it->member_pid) ? $it->member_pid : '',
+                    'member_id' => isset($it->member_id) ? $it->member_id : '',
                 );
             }
         }
@@ -2764,6 +2782,9 @@ class Loan_Model extends CI_Model {
                 'credit' => floatval($r->credit),
                 'description' => $r->description,
                 'savings_account' => isset($r->savings_account) ? $r->savings_account : '',
+                'link_type' => isset($r->link_type) ? $r->link_type : '',
+                'member_pid' => isset($r->member_pid) ? $r->member_pid : '',
+                'member_id' => isset($r->member_id) ? $r->member_id : '',
             );
         }
         return $items;
@@ -2823,9 +2844,10 @@ class Loan_Model extends CI_Model {
      * into member sub-ledgers. GL is already posted — savings uses a
      * system_comment that does not trigger a second GL post.
      *
-     * - Linked lines (savings_account set): debit decreases SL, credit increases SL
-     * - Legacy proceeds deduction: credit to default Savings Deposit COA without a
-     *   link still auto-credits the member's matching savings product
+     * Savings (every savings chart account, including 21110 and 21120), Capital
+     * Build Up, and Paid-up Capital each post to their subsidiary ledger.
+     * A savings line with no linked member account fails instead of posting
+     * the general ledger alone.
      *
      * @return array{success:bool,message?:string}
      */
@@ -2836,102 +2858,117 @@ class Loan_Model extends CI_Model {
 
         // Finance JE Review does not load loan_lang by default.
         $this->lang->load('loan');
-        $this->load->model('finance_model');
-
-        $savings_gl = '21110';
-        $share_gl = '30130';
-        if (function_exists('loan_disbursement_default_deductions')) {
-            foreach (loan_disbursement_default_deductions() as $ded) {
-                if (isset($ded['key']) && $ded['key'] === 'savings_deposit' && !empty($ded['account'])) {
-                    $savings_gl = (string) $ded['account'];
-                }
-                if (isset($ded['key']) && $ded['key'] === 'paid_up_share' && !empty($ded['account'])) {
-                    $share_gl = (string) $ded['account'];
-                }
-            }
+        $this->load->model('cash_disbursement_model');
+        $decision = $this->cash_disbursement_model->evaluate_member_lines(
+            $line_items,
+            isset($loan_info->PID) ? $loan_info->PID : '',
+            isset($loan_info->member_id) ? $loan_info->member_id : '',
+            true,
+            false,
+            false,
+            ''
+        );
+        if ($decision['action'] === 'block') {
+            $detail = !empty($decision['errors'])
+                ? implode(' ', $decision['errors'])
+                : 'Subsidiary ledger link is missing. The General Ledger was not posted.';
+            return array('success' => false, 'message' => $detail);
         }
-
-        $savings_coa = array();
-        foreach ($this->finance_model->savings_coa_list() as $coa) {
-            $savings_coa[(string) $coa] = true;
-        }
-
-        $legacy_savings_credit = 0.0;
-        $share_amount = 0.0;
-        $linked_savings = array();
-        foreach ($line_items as $item) {
-            $account = isset($item['account']) ? (string) $item['account'] : '';
-            $debit = isset($item['debit']) ? floatval($item['debit']) : 0;
-            $credit = isset($item['credit']) ? floatval($item['credit']) : 0;
-            $linked = isset($item['savings_account']) ? trim((string) $item['savings_account']) : '';
-
-            if ($linked !== '' && isset($savings_coa[$account]) && ($debit > 0.009 || $credit > 0.009)) {
-                $linked_savings[] = array(
-                    'savings_account' => $linked,
-                    'gl_account' => $account,
-                    'debit' => $debit,
-                    'credit' => $credit,
-                );
-                continue;
-            }
-
-            if ($credit <= 0.009) {
-                continue;
-            }
-            if ($account === $savings_gl) {
-                $legacy_savings_credit += $credit;
-            } elseif ($account === $share_gl) {
-                $share_amount += $credit;
-            }
-        }
-        $legacy_savings_credit = round($legacy_savings_credit, 2);
-        $share_amount = round($share_amount, 2);
-
-        if ($legacy_savings_credit <= 0.009 && $share_amount <= 0.009 && empty($linked_savings)) {
+        if (empty($decision['sl'])) {
             return array('success' => true);
         }
-
-        $pid = $loan_info->PID;
-        $member_id = $loan_info->member_id;
         $paymethod = $paymethod !== '' && $paymethod !== null ? $paymethod : 'Cash';
-        $comment = 'Loan Disbursement ' . $LID;
+        return $this->apply_member_sl_posts(
+            $decision['sl'],
+            $disburse_date,
+            $paymethod,
+            'Loan Disbursement ' . $LID,
+            $LID
+        );
+    }
 
-        foreach ($linked_savings as $linked_line) {
-            $savings_result = $this->_post_disbursement_savings_subledger(
-                $pid,
-                $member_id,
-                $linked_line['gl_account'],
-                round(max($linked_line['debit'], $linked_line['credit']), 2),
-                $paymethod,
-                $comment,
-                $disburse_date,
-                $LID,
-                $linked_line['savings_account'],
-                $linked_line['debit'] > 0.009 ? 'debit' : 'credit'
-            );
-            if (empty($savings_result['success'])) {
-                return $savings_result;
+    /**
+     * Post the subsidiary-ledger operations for one cash disbursement or loan release.
+     * Savings uses a system comment that does not post the general ledger again.
+     *
+     * @param array $posts
+     * @param string $date
+     * @param string $paymethod
+     * @param string $comment
+     * @param string $refno
+     * @return array{success:bool,message?:string}
+     */
+    function apply_member_sl_posts($posts, $date, $paymethod, $comment, $refno = '') {
+        if (empty($posts)) {
+            return array('success' => true);
+        }
+        $this->lang->load('loan');
+        $this->load->model('finance_model');
+        $this->load->model('contribution_model');
+        $paymethod = $paymethod !== '' && $paymethod !== null ? $paymethod : 'Cash';
+        foreach ($posts as $post) {
+            $kind = isset($post['kind']) ? $post['kind'] : '';
+            $amount = isset($post['amount']) ? round((float) $post['amount'], 2) : 0;
+            $direction = isset($post['direction']) ? $post['direction'] : 'credit';
+            $pid = isset($post['member_pid']) ? $post['member_pid'] : '';
+            $member_id = isset($post['member_id']) ? $post['member_id'] : '';
+            $gl_account = isset($post['gl_account']) ? $post['gl_account'] : '';
+            if ($amount <= 0) {
+                continue;
+            }
+            if ($kind === 'savings') {
+                $result = $this->_post_disbursement_savings_subledger(
+                    $pid,
+                    $member_id,
+                    $gl_account,
+                    $amount,
+                    $paymethod,
+                    $comment,
+                    $date,
+                    $refno,
+                    isset($post['savings_account']) ? $post['savings_account'] : '',
+                    $direction
+                );
+                if (empty($result['success'])) {
+                    return $result;
+                }
+                continue;
+            }
+            if ($kind === 'cbu') {
+                $debit = ($direction === 'debit') ? $amount : 0;
+                $credit = ($direction === 'credit') ? $amount : 0;
+                $receipt = $this->contribution_model->journal_cbu_subledger(
+                    $pid,
+                    $member_id,
+                    $debit,
+                    $credit,
+                    $comment,
+                    $date,
+                    'cash_disbursement'
+                );
+                if (!$receipt) {
+                    return array(
+                        'success' => false,
+                        'message' => 'Failed to post the CBU subsidiary ledger for GL ' . $gl_account . '.',
+                    );
+                }
+                continue;
+            }
+            if ($kind === 'share') {
+                if ($direction === 'debit') {
+                    $result = $this->_refund_disbursement_share_subledger(
+                        $pid, $member_id, $amount, $paymethod, $comment, $date, $gl_account
+                    );
+                } else {
+                    $result = $this->_post_disbursement_share_subledger(
+                        $pid, $member_id, $amount, $paymethod, $comment, $date
+                    );
+                }
+                if (empty($result['success'])) {
+                    return $result;
+                }
             }
         }
-
-        if ($legacy_savings_credit > 0.009) {
-            $savings_result = $this->_post_disbursement_savings_subledger(
-                $pid, $member_id, $savings_gl, $legacy_savings_credit, $paymethod, $comment, $disburse_date, $LID
-            );
-            if (empty($savings_result['success'])) {
-                return $savings_result;
-            }
-        }
-
-        if ($share_amount > 0.009) {
-            $share_result = $this->_post_disbursement_share_subledger(
-                $pid, $member_id, $share_amount, $paymethod, $comment, $disburse_date
-            );
-            if (empty($share_result['success'])) {
-                return $share_result;
-            }
-        }
-
         return array('success' => true);
     }
 
@@ -3134,6 +3171,57 @@ class Loan_Model extends CI_Model {
             );
         }
         return array('success' => true, 'receipt' => $add_share);
+    }
+
+    /**
+     * Debit member share sub-ledger for a paid-up capital refund. No GL.
+     */
+    function _refund_disbursement_share_subledger($pid, $member_id, $real_amount, $paymethod, $comment, $disburse_date, $gl_account = '30130') {
+        $this->lang->load('loan');
+        $this->load->model('setting_model');
+        $this->load->model('share_model');
+        $this->load->helper('cash_disbursement_sl');
+        $gl_account = trim((string) $gl_account) !== '' ? trim((string) $gl_account) : '30130';
+        $share_setup = $this->setting_model->share_setting_info();
+        if (!$share_setup || empty($share_setup->amount) || floatval($share_setup->amount) <= 0) {
+            return array('success' => false, 'message' => cd_sl_msg_share_setup($gl_account));
+        }
+        $share_info = $this->share_model->share_member_info($pid, $member_id);
+        $balance = 0;
+        if ($share_info) {
+            $balance = floatval($share_info->amount) + floatval($share_info->remainbalance);
+        }
+        if (!$share_info || $balance <= 0.009) {
+            return array('success' => false, 'message' => cd_sl_msg_share_missing('this member', $gl_account));
+        }
+        if ($balance + 0.009 < (float) $real_amount) {
+            return array('success' => false, 'message' => cd_sl_msg_share_short('this member', $gl_account));
+        }
+        $cost = floatval($share_setup->amount);
+        $parts = cd_sl_share_split($real_amount, $cost);
+        $share_number = $parts[0];
+        $remain_amount = $parts[1];
+        $amountshare = round($share_number * $cost, 2);
+        $receipt = $this->share_model->refund_share(
+            $pid,
+            $member_id,
+            $paymethod,
+            $cost,
+            $share_number,
+            $amountshare,
+            $remain_amount,
+            $real_amount,
+            $comment,
+            '',
+            $disburse_date
+        );
+        if (!$receipt) {
+            return array(
+                'success' => false,
+                'message' => 'Failed to debit the member share sub-ledger for GL ' . $gl_account . '.',
+            );
+        }
+        return array('success' => true, 'receipt' => $receipt);
     }
 
     /**

@@ -130,6 +130,9 @@ class Loan extends CI_Controller {
             $_POST['income'] = str_replace(',', '', $_POST['income']);
             $_POST['procesingfee'] = str_replace(',', '', $_POST['procesingfee']);
         }
+        if ($this->input->post('installment') !== FALSE && $this->input->post('installment') !== '') {
+            $_POST['installment'] = str_replace(',', '', $this->input->post('installment'));
+        }
         $this->form_validation->set_rules('applicationdate', lang('loan_applicationdate'), 'required|valid_dae');
         $this->form_validation->set_rules('product', lang('loan_product'), 'required');
         $this->form_validation->set_rules('amount', lang('loan_applied_amount'), 'required|numeric');
@@ -198,7 +201,10 @@ class Loan extends CI_Controller {
 
 
 
-            if ($product->maxmum_time >= $installment) {
+            $quoted = $this->loanbase->quote_contract($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval, $lid_input);
+            if (empty($quoted['ok'])) {
+                $this->data['warning'] = $this->_loan_quote_warning($quoted);
+            } else if ($product->maxmum_time >= $installment) {
                 //start validating
 
                 $share_info = $this->share_model->share_member_info($pid, $member_id);
@@ -206,16 +212,13 @@ class Loan extends CI_Controller {
                 $saving_account = $this->finance_model->saving_account_balance_PID($pid, $member_id);
                 $contribution = $this->contribution_model->contribution_balance($pid, $member_id);
 
-                $installment_amount = $this->loanbase->get_installment($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval);
+                $installment_amount = $quoted['installment_amount'];
 
                 if ($this->maximum_loan_allowed($product, $amount, $contribution, $pid) == TRUE  && $this->maximum_contributions_times($product, $amount, $contribution) == TRUE && $this->pass_share_condition($product, $share_info) == TRUE && $this->pass_contribution_condition($product, $contribution) == TRUE && $this->pass_saving_condition($product, $saving_account) == TRUE) {
 
-                    $installment_amount = $this->loanbase->get_installment($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval);
-
-                    $total_interest_amount = $this->loanbase->totalInterest($product->interest_rate, $amount, $installment, $installment_amount, $product->interest_method, $product->interval);
-                    $createloan['installment_amount'] = $installment_amount;
-                    $createloan['total_interest_amount'] = $total_interest_amount;
-                    $createloan['total_loan'] = ($total_interest_amount + $amount);
+                    $createloan['installment_amount'] = $quoted['installment_amount'];
+                    $createloan['total_interest_amount'] = $quoted['total_interest_amount'];
+                    $createloan['total_loan'] = $quoted['total_loan'];
                     $insert = $this->loan_model->add_newloan($createloan,$processingfee);
                     if ($insert) {
                         //notify user
@@ -426,6 +429,153 @@ class Loan extends CI_Controller {
         return $this->_eligibility()->pass_contribution_condition($product, $contribution);
     }
 
+    private function _loan_schedule_row_count($LID) {
+        $pin = current_user()->PIN;
+        $row = $this->db->query(
+            'SELECT COUNT(*) AS cnt FROM loan_contract_repayment_schedule WHERE LID = ? AND PIN = ?',
+            array($LID, $pin)
+        )->row();
+        return $row ? (int) $row->cnt : 0;
+    }
+
+    /**
+     * Interest method and interval the release poster will use for a product.
+     * @return array{interest_method:int,interval:int}
+     */
+    private function _schedule_rules_for_product($product) {
+        // Same fallback as the release poster: unknown method is declining
+        // balance, and a missing interval is monthly. A missing product cannot
+        // be scheduled, so the contract stays editable until a product is chosen.
+        if (!$product) {
+            return array('interest_method' => 1, 'interval' => 0);
+        }
+        $method = isset($product->interest_method) ? $product->interest_method : 1;
+        $interval = isset($product->interval) ? $product->interval : 1;
+        return $this->loanbase->gl_schedule_params($method, $interval);
+    }
+
+    private function _loan_product_schedule_rules($loaninfo) {
+        $product = ($loaninfo && !empty($loaninfo->product_type))
+            ? $this->setting_model->loanproduct($loaninfo->product_type)->row() : null;
+        return $this->_schedule_rules_for_product($product);
+    }
+
+    /**
+     * Flag each contract row with show_loan_edit using loan_list_shows_edit().
+     * Beginning-balance rows that are not yet a contract keep the flag off.
+     */
+    private function _mark_loan_list_edit($rows) {
+        if (empty($rows) || !is_array($rows)) {
+            return $rows;
+        }
+        $pin = current_user()->PIN;
+        $lids = array();
+        $product_ids = array();
+        foreach ($rows as $row) {
+            if (!empty($row->is_beginning_balance) || empty($row->LID)) {
+                continue;
+            }
+            $lids[(string) $row->LID] = (string) $row->LID;
+            if (!empty($row->product_type)) {
+                $product_ids[(int) $row->product_type] = (int) $row->product_type;
+            }
+        }
+
+        $schedule_counts = array();
+        if (!empty($lids)) {
+            $escaped = array();
+            foreach ($lids as $lid) {
+                $escaped[] = $this->db->escape($lid);
+            }
+            $counted = $this->db->query(
+                'SELECT LID, COUNT(*) AS cnt FROM loan_contract_repayment_schedule WHERE PIN = ? AND LID IN (' . implode(',', $escaped) . ') GROUP BY LID',
+                array($pin)
+            )->result();
+            foreach ($counted as $counted_row) {
+                $schedule_counts[(string) $counted_row->LID] = (int) $counted_row->cnt;
+            }
+        }
+
+        $products = array();
+        if (!empty($product_ids)) {
+            $this->db->where('PIN', $pin);
+            $this->db->where_in('id', array_values($product_ids));
+            foreach ($this->db->get('loan_product')->result() as $product) {
+                $products[(int) $product->id] = $product;
+            }
+        }
+
+        foreach ($rows as $row) {
+            if (!empty($row->is_beginning_balance) || empty($row->LID)) {
+                $row->show_loan_edit = 0;
+                continue;
+            }
+            $product = (!empty($row->product_type) && isset($products[(int) $row->product_type]))
+                ? $products[(int) $row->product_type] : null;
+            $rules = $this->_schedule_rules_for_product($product);
+            $schedule_rows = isset($schedule_counts[(string) $row->LID]) ? $schedule_counts[(string) $row->LID] : 0;
+            $row->schedule_rows = $schedule_rows;
+            $row->show_loan_edit = $this->loanbase->loan_list_shows_edit(
+                isset($row->disburse) ? $row->disburse : 0,
+                isset($row->edit) ? $row->edit : 0,
+                $schedule_rows,
+                isset($row->installment_amount) ? $row->installment_amount : 0,
+                isset($row->rate) ? $row->rate : 0,
+                isset($row->number_istallment) ? $row->number_istallment : 0,
+                isset($row->basic_amount) ? $row->basic_amount : 0,
+                $rules['interest_method'],
+                $rules['interval']
+            ) ? 1 : 0;
+        }
+        return $rows;
+    }
+
+    private function _loan_terms_view_state($loaninfo) {
+        $out = array('can_edit' => false, 'needs_recalc' => false);
+        if (!$loaninfo) {
+            return $out;
+        }
+        $rules = $this->_loan_product_schedule_rules($loaninfo);
+        $amortises = $this->loanbase->stored_contract_amortises(
+            $loaninfo->installment_amount,
+            $loaninfo->rate,
+            $loaninfo->number_istallment,
+            $loaninfo->basic_amount,
+            $rules['interest_method'],
+            $rules['interval'],
+            $loaninfo->LID
+        );
+        $out['can_edit'] = $this->loanbase->terms_can_be_edited(
+            $loaninfo->disburse,
+            $loaninfo->edit,
+            $this->_loan_schedule_row_count($loaninfo->LID),
+            $amortises
+        );
+        $out['needs_recalc'] = $out['can_edit'] && !$amortises;
+        return $out;
+    }
+
+    private function _loan_quote_warning($quoted) {
+        $reason = isset($quoted['reason']) ? $quoted['reason'] : '';
+        if ($reason === 'locked') {
+            return lang('loan_terms_locked');
+        }
+        if ($reason === 'zero_rate') {
+            return lang('loan_terms_zero_rate');
+        }
+        if ($reason === 'no_interval') {
+            return lang('loan_terms_no_interval');
+        }
+        if ($reason === 'overrun' && !empty($quoted['overrun'])) {
+            return sprintf(
+                lang('loan_schedule_overrun'),
+                number_format($quoted['overrun']['total_principle'], 2),
+                number_format(isset($quoted['principal']) ? (float) $quoted['principal'] : 0, 2)
+            );
+        }
+        return lang('loan_terms_incomplete');
+    }
+
     function loan_editing($loanid) {
         $this->data['loanid'] = $loanid;
         $LID = decode_id($loanid);
@@ -436,6 +586,9 @@ class Loan extends CI_Controller {
             $_POST['amount'] = str_replace(',', '', $_POST['amount']);
 
             $_POST['income'] = str_replace(',', '', $_POST['income']);
+        }
+        if ($this->input->post('installment') !== FALSE && $this->input->post('installment') !== '') {
+            $_POST['installment'] = str_replace(',', '', $this->input->post('installment'));
         }
         $this->form_validation->set_rules('applicationdate', lang('loan_applicationdate'), 'required|valid_dae');
         $this->form_validation->set_rules('product', lang('loan_product'), 'required');
@@ -475,7 +628,35 @@ class Loan extends CI_Controller {
 
 
 
-            if ($product->maxmum_time >= $installment) {
+            $stored_rules = $this->_loan_product_schedule_rules($info);
+            // Posted installment_amount is never read. The schedule is rebuilt
+            // from the principal, term, rate and product, then refused unless
+            // schedule_overrun() accepts it — the same guard Cash Disbursement uses.
+            $prepared = $this->loanbase->prepare_edited_contract(
+                array(
+                    'LID' => $LID,
+                    'disburse' => $info->disburse,
+                    'edit' => $info->edit,
+                    'installment_amount' => $info->installment_amount,
+                    'rate' => $info->rate,
+                    'term' => $info->number_istallment,
+                    'principal' => $info->basic_amount,
+                    'interest_method' => $stored_rules['interest_method'],
+                    'interval' => $stored_rules['interval'],
+                ),
+                $this->_loan_schedule_row_count($LID),
+                array(
+                    'rate' => $product->interest_rate,
+                    'principal' => $amount,
+                    'term' => $installment,
+                    'interest_method' => $product->interest_method,
+                    'interval' => $product->interval,
+                )
+            );
+
+            if (empty($prepared['ok'])) {
+                $this->data['warning'] = $this->_loan_quote_warning($prepared);
+            } else if ($product->maxmum_time >= $installment) {
                 //start validating
 
                 $share_info = $this->share_model->share_member_info($pid, $member_id);
@@ -483,17 +664,15 @@ class Loan extends CI_Controller {
                 $saving_account = $this->finance_model->saving_account_balance_PID($pid, $member_id);
                 $contribution = $this->contribution_model->contribution_balance($pid, $member_id);
 
-                $installment_amount = $this->loanbase->get_installment($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval);
+                $installment_amount = $prepared['installment_amount'];
 
                 // TEMPORARILY DISABLED: one-third monthly income check — remove comment to re-enable pass_monthly_income()
                 if ($this->maximum_loan_allowed($product, $amount, $contribution, $pid) == TRUE && $this->maximum_contributions_times($product, $amount, $contribution) == TRUE && $this->pass_share_condition($product, $share_info) == TRUE && $this->pass_contribution_condition($product, $contribution) == TRUE && $this->pass_saving_condition($product, $saving_account) == TRUE) {
                     // && $this->pass_monthly_income($createloan['monthly_income'], $pid, $installment_amount, $LID) == TRUE
 
-                    $total_interest_amount = $this->loanbase->totalInterest($product->interest_rate, $amount, $installment, $installment_amount, $product->interest_method, $product->interval);
-                    $createloan['installment_amount'] = $installment_amount;
-                    $createloan['total_interest_amount	'] = $total_interest_amount;
-                    $createloan['total_loan	'] = ($total_interest_amount + $amount);
-
+                    $createloan['installment_amount'] = $prepared['installment_amount'];
+                    $createloan['total_interest_amount'] = $prepared['total_interest_amount'];
+                    $createloan['total_loan'] = $prepared['total_loan'];
 
                     $insert = $this->loan_model->edit_loan_info($createloan, $LID);
                     if ($insert) {
@@ -528,6 +707,9 @@ class Loan extends CI_Controller {
         $this->data['basicinfo'] = $this->member_model->member_basic_info(null, $info->PID, $info->member_id)->row();
         $this->data['contactinfo'] = $this->member_model->member_contact($info->PID);
         $this->data['loaninfo'] = $this->loan_model->loan_info($LID)->row();
+        $terms_state = $this->_loan_terms_view_state($this->data['loaninfo']);
+        $this->data['can_edit_terms'] = $terms_state['can_edit'];
+        $this->data['terms_need_recalc'] = $terms_state['needs_recalc'];
         $this->data['paysource_list'] = $this->contribution_model->contribution_source()->result();
         $this->data['loan_product_list'] = $this->setting_model->loanproduct()->result();
         $this->data['title'] = lang('loan_edit');
@@ -1230,7 +1412,7 @@ $pin = current_user()->PIN;
 
         $sql.= " ORDER BY loan_contract.applicationdate ASC";
 
-        $this->data['loan_list'] = $this->db->query($sql)->result();
+        $this->data['loan_list'] = $this->_mark_loan_list_edit($this->db->query($sql)->result());
         $this->data['content'] = 'loan/member_loan_list';
         $this->load->view('template', $this->data);
     }
@@ -2505,7 +2687,7 @@ $pin = current_user()->PIN;
         $this->data['page_start'] = (int) $page;
         $this->data['per_page'] = (int) $config["per_page"];
 
-        $this->data['loan_list'] = $this->loan_model->search_loan($key, $config["per_page"], $page, $status_filter, $product_id, $date_from, $date_to);
+        $this->data['loan_list'] = $this->_mark_loan_list_edit($this->loan_model->search_loan($key, $config["per_page"], $page, $status_filter, $product_id, $date_from, $date_to));
         // Fix Closed loans that still have principal on the list page.
         if (!empty($this->data['loan_list'])) {
             foreach ($this->data['loan_list'] as $loan_row) {

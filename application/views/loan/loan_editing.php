@@ -364,6 +364,9 @@ $mid_js = $basicinfo ? $basicinfo->member_id : '';
                     <h4><?php echo lang('loan_edit'); ?></h4>
                 </div>
                 <div class="panel-body">
+                    <?php if (!empty($terms_need_recalc)) { ?>
+                        <div class="cbu-alert danger"><?php echo lang('loan_terms_recalc_needed'); ?></div>
+                    <?php } ?>
                     <div class="form-group">
                         <label class="col-lg-4 control-label"><?php echo lang('loan_LID'); ?> : <span class="required">*</span></label>
                         <div class="col-lg-7">
@@ -415,6 +418,28 @@ $mid_js = $basicinfo ? $basicinfo->member_id : '';
                     </div>
 
                     <div class="form-group">
+                        <label class="col-lg-4 control-label"><?php echo lang('loan_installment_amount'); ?> :</label>
+                        <div class="col-lg-7">
+                            <p class="form-control-static" style="padding-top:7px;margin-bottom:0;"><?php echo number_format((float) $loaninfo->installment_amount, 2); ?></p>
+                            <?php if (!empty($can_edit_terms)) { ?>
+                                <span class="help-block" style="margin-top:4px;"><?php echo lang('loan_terms_recalc_hint'); ?></span>
+                            <?php } ?>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="col-lg-4 control-label"><?php echo lang('loan_total_interest'); ?> :</label>
+                        <div class="col-lg-7">
+                            <p class="form-control-static" style="padding-top:7px;"><?php echo number_format((float) $loaninfo->total_interest_amount, 2); ?></p>
+                        </div>
+                    </div>
+                    <div class="form-group">
+                        <label class="col-lg-4 control-label"><?php echo lang('loan_total'); ?> :</label>
+                        <div class="col-lg-7">
+                            <p class="form-control-static" style="padding-top:7px;"><?php echo number_format((float) $loaninfo->total_loan, 2); ?></p>
+                        </div>
+                    </div>
+
+                    <div class="form-group">
                         <label class="col-lg-4 control-label">Monthly Income : <span class="required">*</span></label>
                         <div class="col-lg-7">
                             <input type="text" name="income" value="<?php echo htmlspecialchars($loaninfo->monthly_income, ENT_QUOTES, 'UTF-8'); ?>" class="form-control amountformat"/>
@@ -446,7 +471,7 @@ $mid_js = $basicinfo ? $basicinfo->member_id : '';
                         </div>
                     </div>
 
-                    <?php if ($loaninfo->edit == 0) { ?>
+                    <?php if (!empty($can_edit_terms)) { ?>
                         <div class="form-group cbu-actions">
                             <label class="col-lg-4 control-label">&nbsp;</label>
                             <div class="col-lg-7">

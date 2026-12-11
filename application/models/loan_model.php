@@ -522,8 +522,19 @@ class Loan_Model extends CI_Model {
     }
 
     function edit_loan_info($data, $loanid) {
-        $this->db->update('loan_contract', $data, array('LID' => $loanid));
-        return $loanid;
+        $clean = array();
+        foreach ((array) $data as $key => $value) {
+            $key = trim(str_replace("\t", '', (string) $key));
+            if ($key === '') {
+                continue;
+            }
+            $clean[$key] = $value;
+        }
+        if (empty($clean)) {
+            return FALSE;
+        }
+        $ok = $this->db->update('loan_contract', $clean, array('LID' => $loanid));
+        return $ok ? $loanid : FALSE;
     }
 
     /**

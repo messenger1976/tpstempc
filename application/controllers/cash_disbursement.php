@@ -628,7 +628,8 @@ class Cash_disbursement extends CI_Controller {
                     $this->session->set_flashdata('message', lang('cash_disbursement_update_success'));
                     redirect(current_lang() . '/cash_disbursement/cash_disbursement_view/' . encode_id($id), 'refresh');
                 } else {
-                    $this->data['warning'] = lang('cash_disbursement_update_fail');
+                    $detail = trim((string) $this->cash_disbursement_model->last_error);
+                    $this->data['warning'] = lang('cash_disbursement_update_fail') . ($detail !== '' ? ': ' . $detail : '');
                 }
             }
         }
@@ -737,7 +738,8 @@ class Cash_disbursement extends CI_Controller {
         if ($result) {
             $this->session->set_flashdata('message', lang('cash_disbursement_delete_success'));
         } else {
-            $this->session->set_flashdata('warning', lang('cash_disbursement_delete_fail'));
+            $detail = trim((string) $this->cash_disbursement_model->last_error);
+            $this->session->set_flashdata('warning', lang('cash_disbursement_delete_fail') . ($detail !== '' ? ': ' . $detail : ''));
         }
         
         redirect(current_lang() . '/cash_disbursement/cash_disbursement_list', 'refresh');

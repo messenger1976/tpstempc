@@ -6,6 +6,9 @@
  */
 class Cash_disbursement_model extends CI_Model {
 
+    /** Reason the last delete/update returned false (shown to the user), '' when none. */
+    public $last_error = '';
+
     function __construct() {
         parent::__construct();
     }
@@ -242,8 +245,25 @@ class Cash_disbursement_model extends CI_Model {
             return false;
         }
 
+        $this->last_error = '';
+        // Schema ensure runs BEFORE the transaction (ALTER TABLE would implicitly commit it).
+        $this->load->model('loan_model');
+        $this->loan_model->ensure_release_workflow_columns();
+
         // Start transaction
         $this->db->trans_start();
+
+        // This edit replaces the accounting entry and is only allowed while the disbursement is
+        // not posted. Reverse any Savings / Share / CBU rows still carrying its number first
+        // (while the header still has its current disburse_no), otherwise a later repost would
+        // post them a second time.
+        $sl_rev = $this->loan_model->reverse_cash_disbursement_subledgers($id, 'Cash disbursement edited');
+        if (empty($sl_rev['success'])) {
+            $this->last_error = !empty($sl_rev['message']) ? $sl_rev['message'] : 'Failed to reverse the member sub-ledger entries.';
+            $this->db->_trans_status = FALSE;
+            $this->db->trans_complete();
+            return false;
+        }
 
         // Remove old journal entry FIRST (while header still has current disburse_no so description lookup works)
         $this->_delete_journal_entries_for_disbursement($id);
@@ -339,10 +359,28 @@ class Cash_disbursement_model extends CI_Model {
             return false;
         }
 
+        $this->last_error = '';
+        // Schema ensure runs BEFORE the transaction (ALTER TABLE would implicitly commit it).
+        $this->load->model('loan_model');
+        $this->loan_model->ensure_release_workflow_columns();
+
         // Start transaction
         $this->db->trans_start();
 
         $disburse = $this->get_cash_disbursement($id);
+
+        // Reverse the member Savings / Share / CBU rows this disbursement posted, in this same
+        // transaction (the controller only allows delete while the GL is not posted, so these
+        // are orphans). Any failure rolls the whole delete back.
+        if ($disburse) {
+            $sl_rev = $this->loan_model->reverse_cash_disbursement_subledgers($id, 'Cash disbursement deleted');
+            if (empty($sl_rev['success'])) {
+                $this->last_error = !empty($sl_rev['message']) ? $sl_rev['message'] : 'Failed to reverse the member sub-ledger entries.';
+                $this->db->_trans_status = FALSE;
+                $this->db->trans_complete();
+                return false;
+            }
+        }
 
         // Delete linked journal entry and its items first (may block FK or leave orphans)
         $this->_delete_journal_entries_for_disbursement($id);

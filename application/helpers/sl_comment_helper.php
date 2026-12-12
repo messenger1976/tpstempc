@@ -181,7 +181,7 @@ if (!function_exists('sl_comment_void_loan_release')) {
      */
     function sl_comment_void_loan_release($stored_comment, $lid, $details, $receipt) {
         $stored = trim((string) $stored_comment);
-        if (preg_match('/^Loan Release \S+ /i', $stored)) {
+        if (preg_match('/^(Loan Release \S+ |Cash Disbursement \S+(?: |$))/i', $stored)) {
             $base = $stored;
         } else {
             $d = is_array($details) ? $details : array();
@@ -193,6 +193,40 @@ if (!function_exists('sl_comment_void_loan_release')) {
             );
         }
         return sl_comment_build_void($base, $receipt);
+    }
+}
+
+if (!function_exists('sl_comment_cd_match_sql')) {
+    /**
+     * SQL condition matching every SL comment posted for one Cash Disbursement number:
+     *   "Cash Disbursement CD-14981"                       (no description)
+     *   "Cash Disbursement CD-14981 . <description>"
+     *   "Loan Release LN1265 (..) . LD-00478 . CD-14981"   (CD number is the last ref)
+     * The number is always delimited by a space (and the end of text or a following
+     * space), so CD-14 never matches CD-149 or ACD-14. Reversal rows start with
+     * "Void" and never match.
+     */
+    function sl_comment_cd_match_sql($db, $cd_no, $column = 'comment') {
+        $cd_no = sl_comment_clean($cd_no, 30);
+        $col = preg_replace('/[^A-Za-z0-9_.]/', '', (string) $column);
+        if ($cd_no === '') {
+            return '(1 = 0)';
+        }
+        $esc = sl_comment_like_escape($cd_no);
+        return '(' . $col . ' = ' . $db->escape('Cash Disbursement ' . $cd_no)
+            . ' OR ' . $col . ' LIKE ' . $db->escape('Cash Disbursement ' . $esc . ' %')
+            . ' OR ' . $col . ' LIKE ' . $db->escape('Loan Release % ' . $esc)
+            . ' OR ' . $col . ' LIKE ' . $db->escape('Loan Release % ' . $esc . ' %') . ')';
+    }
+}
+
+if (!function_exists('sl_comment_loan_legacy_match_sql')) {
+    /**
+     * Only the legacy "Loan Disbursement LNxxx" comment (it carries no CD number).
+     */
+    function sl_comment_loan_legacy_match_sql($db, $lid, $column = 'comment') {
+        $col = preg_replace('/[^A-Za-z0-9_.]/', '', (string) $column);
+        return '(' . $col . ' = ' . $db->escape('Loan Disbursement ' . trim((string) $lid)) . ')';
     }
 }
 

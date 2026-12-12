@@ -7993,12 +7993,13 @@ class Loan_Model extends CI_Model {
     /**
      * Reverse savings CR/DR posted from loan disbursement / restructure lines (no second GL).
      */
-    function _reverse_disbursement_savings_subledgers($LID, $reason = '') {
+    function _reverse_disbursement_savings_subledgers($LID, $reason = '', $match_sql = null) {
         $pin = current_user()->PIN;
         $this->load->model('finance_model');
         $this->load->helper('sl_comment');
+        // $match_sql: optional comment condition (Cash Disbursement reversal); default is the loan.
         $rows = $this->db->where('PIN', $pin)
-            ->where(sl_comment_loan_match_sql($this->db, $LID), NULL, FALSE)
+            ->where($match_sql !== null ? $match_sql : sl_comment_loan_match_sql($this->db, $LID), NULL, FALSE)
             ->where('system_comment', 'LOAN DISBURSEMENT DEDUCTION')
             ->where_in('trans_type', array('CR', 'DR'))
             ->order_by('id', 'ASC')
@@ -8068,13 +8069,14 @@ class Loan_Model extends CI_Model {
     /**
      * Reverse share buys posted as loan disbursement deductions.
      */
-    function _reverse_disbursement_share_subledgers($LID, $reason = '') {
+    function _reverse_disbursement_share_subledgers($LID, $reason = '', $match_sql = null, $trans_types = array('CR')) {
         $pin = current_user()->PIN;
         $this->load->model('share_model');
         $this->load->helper('sl_comment');
+        // $match_sql / $trans_types: Cash Disbursement reversal also covers refund (DR) lines.
         $rows = $this->db->where('PIN', $pin)
-            ->where(sl_comment_loan_match_sql($this->db, $LID), NULL, FALSE)
-            ->where('trans_type', 'CR')
+            ->where($match_sql !== null ? $match_sql : sl_comment_loan_match_sql($this->db, $LID), NULL, FALSE)
+            ->where_in('trans_type', $trans_types)
             ->order_by('id', 'DESC')
             ->get('share_transaction')
             ->result();
@@ -8115,12 +8117,12 @@ class Loan_Model extends CI_Model {
      *
      * @return array{success:bool,count?:int,message?:string}
      */
-    function _reverse_disbursement_cbu_subledgers($LID, $reason = '') {
+    function _reverse_disbursement_cbu_subledgers($LID, $reason = '', $match_sql = null) {
         $pin = current_user()->PIN;
         $this->load->model('contribution_model');
         $this->load->helper('sl_comment');
         $rows = $this->db->where('PIN', $pin)
-            ->where(sl_comment_loan_match_sql($this->db, $LID), NULL, FALSE)
+            ->where($match_sql !== null ? $match_sql : sl_comment_loan_match_sql($this->db, $LID), NULL, FALSE)
             ->where_in('trans_type', array('CR', 'DR'))
             ->order_by('id', 'DESC')
             ->get('contribution_transaction')
@@ -8128,7 +8130,7 @@ class Loan_Model extends CI_Model {
         if (empty($rows)) {
             return array('success' => true, 'count' => 0);
         }
-        $details = sl_comment_loan_details(array($LID));
+        $details = (trim((string) $LID) !== '') ? sl_comment_loan_details(array($LID)) : array();
         $d = isset($details[$LID]) ? $details[$LID] : array();
         $count = 0;
         foreach ($rows as $trans) {
@@ -8180,6 +8182,88 @@ class Loan_Model extends CI_Model {
             $count++;
         }
         return array('success' => true, 'count' => $count);
+    }
+
+    /**
+     * Reverse the member sub-ledger rows (Savings, Share, CBU) a Cash Disbursement posted,
+     * for the Cash Disbursement delete / edit paths. No GL here: those paths only run for a
+     * disbursement that is NOT posted to the GL, so any SL row still carrying its number is
+     * an orphan (e.g. left by an older, partly failed posting) and would double-post if the
+     * disbursement were reposted.
+     *
+     * Matches by CD number, delimited so CD-14 never matches CD-149:
+     *   "Cash Disbursement CD-xxxx . <text>" and "Loan Release LNx (..) . LD-.. . CD-xxxx".
+     * The legacy "Loan Disbursement LNxxx" comment has no CD number; it is only reversed
+     * when this disbursement is the loan's one and only release.
+     *
+     * Idempotent (reversed rows are skipped), keeps the balance guards of the individual
+     * reversals, and must run inside the caller's DB transaction (the caller rolls back on
+     * failure). A release that is already 'paid' is refused: the loan is disbursed, so the
+     * loan void (not a sub-ledger-only reversal) has to be used.
+     *
+     * @return array{success:bool,savings?:int,share?:int,cbu?:int,message?:string}
+     */
+    function reverse_cash_disbursement_subledgers($cash_disbursement_id, $reason = '') {
+        $pin = current_user()->PIN;
+        $cash_disbursement_id = (int) $cash_disbursement_id;
+        $reason = trim((string) $reason);
+        if ($reason === '') {
+            $reason = 'Cash disbursement removed';
+        }
+        $empty = array('success' => true, 'savings' => 0, 'share' => 0, 'cbu' => 0);
+        $this->load->model('cash_disbursement_model');
+        $this->load->helper('sl_comment');
+        $cd = $this->cash_disbursement_model->get_cash_disbursement($cash_disbursement_id);
+        if (!$cd) {
+            return $empty;
+        }
+        $cd_no = trim((string) (isset($cd->disburse_no) ? $cd->disburse_no : ''));
+        if ($cd_no === '') {
+            return $empty;
+        }
+        $lid = trim((string) (isset($cd->loan_release_lid) ? $cd->loan_release_lid : ''));
+        $match = sl_comment_cd_match_sql($this->db, $cd_no);
+
+        if ($lid !== '' && $this->db->field_exists('cash_disbursement_id', 'loan_contract_disburse')) {
+            $release = $this->db->where('PIN', $pin)
+                ->where('cash_disbursement_id', $cash_disbursement_id)
+                ->order_by('id', 'DESC')
+                ->limit(1)
+                ->get('loan_contract_disburse')
+                ->row();
+            if ($release) {
+                if (isset($release->release_status) && $release->release_status === 'paid') {
+                    return array(
+                        'success' => false,
+                        'message' => 'The loan release for ' . $cd_no . ' is already paid. Void the loan release first; its sub-ledger entries cannot be reversed on their own.',
+                    );
+                }
+                $releases = $this->db->where('PIN', $pin)->where('LID', $lid)->count_all_results('loan_contract_disburse');
+                if ($releases <= 1) {
+                    $match = '(' . $match . ' OR ' . sl_comment_loan_legacy_match_sql($this->db, $lid) . ')';
+                }
+            }
+        }
+        $ref = $lid !== '' ? $lid : $cd_no;
+
+        $savings = $this->_reverse_disbursement_savings_subledgers($ref, $reason, $match);
+        if (empty($savings['success'])) {
+            return $savings;
+        }
+        $share = $this->_reverse_disbursement_share_subledgers($ref, $reason, $match, array('CR', 'DR'));
+        if (empty($share['success'])) {
+            return $share;
+        }
+        $cbu = $this->_reverse_disbursement_cbu_subledgers($lid, $reason, $match);
+        if (empty($cbu['success'])) {
+            return $cbu;
+        }
+        return array(
+            'success' => true,
+            'savings' => (int) (isset($savings['count']) ? $savings['count'] : 0),
+            'share' => (int) (isset($share['count']) ? $share['count'] : 0),
+            'cbu' => (int) (isset($cbu['count']) ? $cbu['count'] : 0),
+        );
     }
 
     /**

@@ -449,3 +449,36 @@ if (!function_exists('sl_comment_particulars_html')) {
         return $html;
     }
 }
+
+if (!function_exists('sl_comment_build_share_beginning_balance')) {
+    /**
+     * "Beginning Balance as of 12/31/2024 . Deposit on Shares . BB-SH-2024-12-31-001"
+     */
+    function sl_comment_build_share_beginning_balance($as_of, $batch_no = '', $label = 'Deposit on Shares') {
+        $ts = strtotime((string) $as_of);
+        $out = 'Beginning Balance as of ' . ($ts ? date('m/d/Y', $ts) : sl_comment_clean($as_of, 20));
+        $label = sl_comment_clean($label, 40);
+        if ($label !== '') {
+            $out .= sl_comment_sep() . $label;
+        }
+        $batch_no = sl_comment_clean($batch_no, 40);
+        if ($batch_no !== '') {
+            $out .= sl_comment_sep() . $batch_no;
+        }
+        return sl_comment_clean($out, 190);
+    }
+}
+
+if (!function_exists('sl_comment_is_beginning_balance')) {
+    /**
+     * True for beginning balance rows (share / CBU / savings), ignoring void rows.
+     */
+    function sl_comment_is_beginning_balance($comment, $system_comment = '') {
+        $c = strtoupper((string) $comment);
+        $s = strtoupper((string) $system_comment);
+        if (strpos($c, 'VOID') !== false || strpos($s, 'VOID') !== false) {
+            return false;
+        }
+        return (strpos($c, 'BEGINNING BALANCE') !== false || strpos($s, 'BEGINNING BALANCE') !== false);
+    }
+}

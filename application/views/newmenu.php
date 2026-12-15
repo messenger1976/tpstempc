@@ -168,6 +168,9 @@ $current_member_id = ($current_user_data && isset($current_user_data->member_id)
                         <?php if (has_role(4, 'Share_transaction')) { ?>
                             <li class="<?php echo ($activefunction == 'share_transaction_search' ? 'active' : ''); ?>"><a href="<?php echo site_url(current_lang() . '/share/share_transaction_search'); ?>"><?php echo lang('share_transaction_search'); ?></a></li>
                         <?php } ?>
+                        <?php if ($this->ion_auth->is_admin() || has_role(4, 'Share_beginning_balance')) { ?>
+                            <li class="<?php echo ($this->uri->segment(1) == 'share_bb' || $this->uri->segment(2) == 'share_bb' ? 'active' : ''); ?>"><a href="<?php echo site_url(current_lang() . '/share_bb'); ?>">Beginning Balances</a></li>
+                        <?php } ?>
 
                     </ul>
                 </li>

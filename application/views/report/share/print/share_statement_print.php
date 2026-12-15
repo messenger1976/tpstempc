@@ -100,7 +100,7 @@
                     </table>
                     <div style="text-align: right; font-size: 10px; font-weight: bold;"> Amount Remain for the next transaction : <?php 
                     $remain_amount = $this->db->get_where('members_share',array('member_id'=>$reportinfo->description))->row();
-                    $remain_amount_data = (count($remain_amount) > 0 ? $remain_amount->remainbalance : 0);
+                    $remain_amount_data = (!empty($remain_amount) ? $remain_amount->remainbalance : 0);
                     echo number_format($remain_amount_data, 2); ?></div>
                     <div style="text-align: right; font-size: 15px; font-weight: bold;"> Share Balance : <?php echo number_format($share_balance,2);?></div>
                     <div style="text-align: right; font-size: 15px; font-weight: bold;"> Balance : <?php echo number_format($balance,2);?></div>

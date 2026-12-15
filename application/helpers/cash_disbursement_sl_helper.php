@@ -45,7 +45,9 @@ if (!function_exists('cd_sl_share_accounts')) {
      * @return array
      */
     function cd_sl_share_accounts($extra = array()) {
-        $codes = array('30130');
+        // 30300 = Deposit for Share Capital Subscription (member share deposits).
+        // 30130 stays classified as CBU first when it is the configured CBU account.
+        $codes = array('30130', '30300');
         if (function_exists('loan_disbursement_default_deductions')) {
             foreach (loan_disbursement_default_deductions() as $ded) {
                 if (isset($ded['key']) && $ded['key'] === 'paid_up_share' && !empty($ded['account'])) {

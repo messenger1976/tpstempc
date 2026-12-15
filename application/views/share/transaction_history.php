@@ -528,6 +528,10 @@ $upto_val = (isset($sp['upto']) && $sp['upto'] !== '') ? format_date($sp['upto']
                                         <br/>
                                         <span class="void-pill done"><?php echo lang('share_voided_label'); ?></span>
                                     <?php } ?>
+                                    <?php if (function_exists('sl_comment_is_beginning_balance') && sl_comment_is_beginning_balance(isset($value->comment) ? $value->comment : '', isset($value->system_comment) ? $value->system_comment : '')) { ?>
+                                        <br/>
+                                        <span class="label label-info" title="Beginning balance">BB</span>
+                                    <?php } ?>
                                 </td>
                                 <td><span class="member-id-chip"><?php echo htmlspecialchars($value->PID, ENT_QUOTES, 'UTF-8'); ?></span></td>
                                 <td><?php echo htmlspecialchars($value->member_id, ENT_QUOTES, 'UTF-8'); ?></td>

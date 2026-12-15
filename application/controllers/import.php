@@ -662,7 +662,18 @@ class Import extends CI_Controller {
 
     function get_share_from_amount($dividend, $divisor) {
         $quotient = intval($dividend / $divisor);
-        $remainder = $dividend % $divisor;
+        // Use fmod + rounding: PHP's % casts both operands to int and drops decimals
+        // (e.g. 296.09 % 500 == 296).
+        $divisor = (float) $divisor;
+        if ($divisor <= 0) {
+            return array(0, round((float) $dividend, 2));
+        }
+        $quotient = (int) floor(round((float) $dividend / $divisor, 6));
+        $remainder = round((float) $dividend - ($quotient * $divisor), 2);
+        if ($remainder >= $divisor - 0.004) {
+            $quotient++;
+            $remainder = round($remainder - $divisor, 2);
+        }
         return array($quotient, $remainder);
     }
 

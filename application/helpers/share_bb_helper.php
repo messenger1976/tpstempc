@@ -494,3 +494,126 @@ if (!function_exists('share_balance_asof_rows')) {
         return array('rows' => $rows, 'summary' => $summary);
     }
 }
+
+
+if (!function_exists('share_bb_pending_dir')) {
+    /**
+     * Folder that holds uploaded beginning-balance files and their pending data.
+     */
+    function share_bb_pending_dir() {
+        return rtrim(FCPATH, '/\\') . DIRECTORY_SEPARATOR . 'uploads' . DIRECTORY_SEPARATOR . 'share_bb' . DIRECTORY_SEPARATOR;
+    }
+}
+
+if (!function_exists('share_bb_pending_prepare_dir')) {
+    /**
+     * Create the upload folder and block direct web access to the files in it.
+     */
+    function share_bb_pending_prepare_dir($dir) {
+        if (!is_dir($dir) && !@mkdir($dir, 0755, true) && !is_dir($dir)) {
+            return false;
+        }
+        $ht = $dir . '.htaccess';
+        if (!is_file($ht)) {
+            $rules = "<IfModule mod_authz_core.c>\n    Require all denied\n</IfModule>\n"
+                . "<IfModule !mod_authz_core.c>\n    Order allow,deny\n    Deny from all\n</IfModule>\n";
+            @file_put_contents($ht, $rules);
+        }
+        $index = $dir . 'index.html';
+        if (!is_file($index)) {
+            @file_put_contents($index, '');
+        }
+        return is_writable($dir);
+    }
+}
+
+if (!function_exists('share_bb_pending_token_valid')) {
+    function share_bb_pending_token_valid($token) {
+        return is_string($token) && preg_match('/^[a-f0-9]{32}$/', $token) === 1;
+    }
+}
+
+if (!function_exists('share_bb_pending_file')) {
+    function share_bb_pending_file($dir, $token) {
+        return rtrim($dir, '/\\') . DIRECTORY_SEPARATOR . 'pending_' . $token . '.php';
+    }
+}
+
+if (!function_exists('share_bb_pending_save')) {
+    /**
+     * Save the parsed upload on the server. The session only keeps the token,
+     * because the session is stored in a browser cookie that cannot hold all rows.
+     *
+     * @return string|false token on success
+     */
+    function share_bb_pending_save($dir, array $pending, $user_id) {
+        if (!share_bb_pending_prepare_dir($dir)) {
+            return false;
+        }
+        try {
+            $token = bin2hex(random_bytes(16));
+        } catch (Exception $e) {
+            $token = md5(uniqid('', true) . mt_rand());
+        }
+        $pending['user_id'] = (int) $user_id;
+        $pending['saved_at'] = time();
+        $body = "<?php defined('BASEPATH') OR exit('No direct script access allowed'); ?>\n" . serialize($pending);
+        $file = share_bb_pending_file($dir, $token);
+        if (@file_put_contents($file, $body, LOCK_EX) === false) {
+            return false;
+        }
+        return $token;
+    }
+}
+
+if (!function_exists('share_bb_pending_load')) {
+    /**
+     * Load a pending upload saved by share_bb_pending_save().
+     * Returns null when the token is invalid, the file is missing, or it belongs to another user.
+     */
+    function share_bb_pending_load($dir, $token, $user_id) {
+        if (!share_bb_pending_token_valid($token)) {
+            return null;
+        }
+        $file = share_bb_pending_file($dir, $token);
+        if (!is_file($file)) {
+            return null;
+        }
+        $body = @file_get_contents($file);
+        if ($body === false) {
+            return null;
+        }
+        $pos = strpos($body, "\n");
+        if ($pos === false) {
+            return null;
+        }
+        $data = @unserialize(substr($body, $pos + 1));
+        if (!is_array($data) || empty($data['rows']) || !is_array($data['rows'])) {
+            return null;
+        }
+        if (!isset($data['user_id']) || (int) $data['user_id'] !== (int) $user_id) {
+            return null;
+        }
+        $base = realpath($dir);
+        if (!empty($data['path'])) {
+            $real = realpath($data['path']);
+            if ($base === false || $real === false || strpos($real, $base . DIRECTORY_SEPARATOR) !== 0) {
+                return null;
+            }
+        }
+        $data['token'] = $token;
+        return $data;
+    }
+}
+
+if (!function_exists('share_bb_pending_delete')) {
+    function share_bb_pending_delete($dir, $token) {
+        if (!share_bb_pending_token_valid($token)) {
+            return;
+        }
+        $file = share_bb_pending_file($dir, $token);
+        if (is_file($file)) {
+            @unlink($file);
+        }
+    }
+}

@@ -69,7 +69,7 @@ class Share_bb extends CI_Controller {
         $this->data['gl'] = $this->share_bb_model->gl_balance(Share_bb_model::GL_ACCOUNT);
         $this->data['bb'] = $this->share_bb_model->bb_subledger_total();
         $this->data['ms'] = $this->share_bb_model->members_share_totals();
-        $this->data['pending'] = $this->session->userdata('share_bb_pending');
+        $this->data['pending'] = $this->load_pending();
         $this->data['content'] = 'share/beginning_balance';
         $this->load->view('template', $this->data);
     }
@@ -96,11 +96,13 @@ class Share_bb extends CI_Controller {
             $as_of = Share_bb_model::DEFAULT_AS_OF;
         }
 
-        $dir = FCPATH . 'uploads/share_bb/';
-        if (!is_dir($dir)) {
-            @mkdir($dir, 0755, true);
+        $dir = share_bb_pending_dir();
+        if (!share_bb_pending_prepare_dir($dir)) {
+            $this->session->set_flashdata('warning', 'Could not save the uploaded file. The folder uploads/share_bb is not writable.');
+            redirect($this->url(), 'refresh');
+            return;
         }
-        $stored = $dir . date('YmdHis') . '_' . preg_replace('/[^A-Za-z0-9._-]/', '_', $name);
+        $stored = $dir . date('YmdHis') . '_' . bin2hex(random_bytes(4)) . '_' . preg_replace('/[^A-Za-z0-9._-]/', '_', $name);
         if (!move_uploaded_file($_FILES['file']['tmp_name'], $stored)) {
             $this->session->set_flashdata('warning', 'Could not save the uploaded file.');
             redirect($this->url(), 'refresh');
@@ -114,7 +116,12 @@ class Share_bb extends CI_Controller {
             redirect($this->url(), 'refresh');
             return;
         }
-        $this->session->set_userdata('share_bb_pending', array(
+        // Replace any earlier pending upload from this session.
+        $this->clear_pending();
+
+        // Keep the parsed rows in a file on the server. The session lives in a
+        // browser cookie, which is too small for all 424 rows (about 70 KB).
+        $token = share_bb_pending_save($dir, array(
             'path' => $stored,
             'file_name' => $name,
             'file_hash' => hash_file('sha256', $stored),
@@ -123,12 +130,40 @@ class Share_bb extends CI_Controller {
             'sheet_total' => $parsed['sheet_total'],
             'as_of_text' => $parsed['as_of_text'],
             'rows' => $parsed['rows'],
+        ), $this->share_bb_model->user_id());
+        if ($token === false) {
+            @unlink($stored);
+            $this->session->set_flashdata('warning', 'Could not save the uploaded data for preview. Check that uploads/share_bb is writable.');
+            redirect($this->url(), 'refresh');
+            return;
+        }
+        $this->session->set_userdata('share_bb_pending', array(
+            'token' => $token,
+            'file_name' => $name,
         ));
         redirect($this->url('preview'), 'refresh');
     }
 
+    /**
+     * Pending upload for this session, read from the server-side file.
+     * Older sessions that still hold the full rows in the cookie are accepted too.
+     */
+    private function load_pending() {
+        $ref = $this->session->userdata('share_bb_pending');
+        if (empty($ref) || !is_array($ref)) {
+            return null;
+        }
+        if (!empty($ref['rows']) && is_array($ref['rows'])) {
+            return $ref;
+        }
+        if (empty($ref['token'])) {
+            return null;
+        }
+        return share_bb_pending_load(share_bb_pending_dir(), $ref['token'], $this->share_bb_model->user_id());
+    }
+
     private function pending_validation(&$pending) {
-        $pending = $this->session->userdata('share_bb_pending');
+        $pending = $this->load_pending();
         if (empty($pending) || empty($pending['rows'])) {
             return null;
         }
@@ -158,9 +193,13 @@ class Share_bb extends CI_Controller {
     }
 
     private function clear_pending() {
-        $pending = $this->session->userdata('share_bb_pending');
+        $ref = $this->session->userdata('share_bb_pending');
+        $pending = $this->load_pending();
         if (!empty($pending['path']) && is_file($pending['path'])) {
             @unlink($pending['path']);
+        }
+        if (is_array($ref) && !empty($ref['token'])) {
+            share_bb_pending_delete(share_bb_pending_dir(), $ref['token']);
         }
         $this->session->unset_userdata('share_bb_pending');
     }

@@ -173,7 +173,7 @@ $loan_list = isset($loan_list) ? $loan_list : array();
                                 <td><?php echo htmlspecialchars(!empty($value->product_name) ? $value->product_name : '-', ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td><?php echo htmlspecialchars($app_date, ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td class="amount-cell"><?php echo number_format($value->basic_amount, 2); ?></td>
-                                <td style="text-align:center;"><?php echo htmlspecialchars((int) $value->number_istallment . ($interval_desc !== '' ? ' ' . $interval_desc : ''), ENT_QUOTES, 'UTF-8'); ?></td>
+                                <td style="text-align:center;"><?php echo htmlspecialchars(((float) $value->number_istallment + 0) . ($interval_desc !== '' ? ' ' . $interval_desc : ''), ENT_QUOTES, 'UTF-8'); ?></td>
                                 <td class="amount-cell"><?php echo number_format($value->installment_amount, 2); ?></td>
                                 <td class="amount-cell"><?php echo number_format($value->total_interest_amount, 2); ?></td>
                                 <td class="amount-cell"><?php echo number_format($value->total_loan, 2); ?></td>

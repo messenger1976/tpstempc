@@ -448,7 +448,7 @@ class Loan_Model extends CI_Model {
             'status_name' => $status_name,
             'loan_amount' => isset($loan->basic_amount) ? round(floatval($loan->basic_amount), 2) : 0,
             'interest_rate' => isset($loan->rate) && $loan->rate !== '' && $loan->rate !== null ? floatval($loan->rate) : 0,
-            'term' => isset($loan->number_istallment) ? (int) $loan->number_istallment : 0,
+            'term' => isset($loan->number_istallment) ? (float) $loan->number_istallment : 0,
             'interval_label' => $interval_label,
             'monthly_installment' => isset($loan->installment_amount) ? round(floatval($loan->installment_amount), 2) : 0,
             'first_installment_date' => $first_installment_date,
@@ -2355,8 +2355,21 @@ class Loan_Model extends CI_Model {
             return null;
         }
         $loan = $this->db->where('LID', trim((string) $LID))->where('PIN', $pin)->get('loan_contract')->row();
-        $weekly = ($loan && (int) $loan->interval === 2);
-        return date('Y-m-d', strtotime($release . ($weekly ? ' +7 days' : ' +1 month')));
+        $this->load->library('loanbase');
+        $product_name = null;
+        if ($loan && !empty($loan->product_type)) {
+            $prod = $this->db->where('id', (int) $loan->product_type)->get('loan_product')->row();
+            if ($prod && isset($prod->name)) {
+                $product_name = $prod->name;
+            }
+        }
+        return $this->loanbase->first_due_date(
+            $release,
+            $loan ? $loan->interval : 1,
+            $loan ? $loan->number_istallment : 1,
+            $loan ? $loan->product_type : null,
+            $product_name
+        );
     }
 
     /**
@@ -2576,14 +2589,21 @@ class Loan_Model extends CI_Model {
             );
         }
 
+        $product = $this->setting_model->loanproduct($loaninfo->product_type)->row();
+        $product_name = $product ? $product->name : null;
+
         // The first installment falls due one period AFTER the release (1 month monthly /
-        // 7 days weekly) - the same rule as Beginning Balance activation - never on the
-        // release date itself, otherwise a loan is already overdue the day it is released.
-        $first_due = date('Y-m-d', strtotime($pay_date . (((int) $loaninfo->interval === 2) ? ' +7 days' : ' +1 month')));
+        // 7 days weekly), or May 15 for fractional Bonus Loans.
+        $first_due = $this->loanbase->first_due_date(
+            $pay_date,
+            $loaninfo->interval,
+            $loaninfo->number_istallment,
+            $loaninfo->product_type,
+            $product_name
+        );
 
         $schedule_exists = $this->db->where('LID', $LID)->where('PIN', $pin)->count_all_results('loan_contract_repayment_schedule');
         if (!$schedule_exists) {
-            $product = $this->setting_model->loanproduct($loaninfo->product_type)->row();
             if (!$product) {
                 return array('success' => false, 'message' => 'Loan product not found. Cannot create repayment schedule.');
             }
@@ -2597,7 +2617,9 @@ class Loan_Model extends CI_Model {
                 $loaninfo->basic_amount,
                 $LID,
                 $interest_method,
-                $interval
+                $interval,
+                $loaninfo->product_type,
+                $product_name
             );
             if (empty($schedule)) {
                 return array('success' => false, 'message' => 'Could not build the repayment schedule for ' . $LID . '.');
@@ -4748,12 +4770,12 @@ class Loan_Model extends CI_Model {
             }
             $method = ((int) $row->interest_method === 2) ? 2 : 1;
             $rate = (float) $row->rate;
-            $term = (int) $row->number_istallment;
+            $term = (float) $row->number_istallment;
             // The installment these terms should carry. Guarded because get_installment()
             // divides by pow(1+rate,term)-1, which is zero for a 0% declining-balance loan.
             $correct = 0.0;
             if ($term > 0 && ($method === 2 || $rate > 0)) {
-                $correct = $CI->loanbase->get_installment($rate, $row->basic_amount, $term, $method, $interval);
+                $correct = $CI->loanbase->get_installment($rate, $row->basic_amount, $term, $method, $interval, isset($row->product_type) ? $row->product_type : null);
             }
             $lent = round((float) $row->basic_amount, 2);
             $schedule_principle = round((float) $row->schedule_principle, 2);

@@ -407,6 +407,7 @@ $lang['loan_terms_recalc_hint'] = 'Saving recalculates the installment, interest
 $lang['loan_terms_incomplete'] = 'Enter a principal and at least one installment before a repayment schedule can be built.';
 $lang['loan_terms_zero_rate'] = 'A declining-balance loan needs an interest rate above zero before a repayment schedule can be built.';
 $lang['loan_terms_no_interval'] = 'This loan product has no monthly or weekly interval, so a repayment schedule cannot be built.';
+$lang['loan_terms_decimal_not_allowed'] = 'Decimal installment terms are only allowed for Bonus Loan.';
 $lang['loan_schedule_generate_failed'] = 'Could not generate the repayment schedule. Please try again.';
 $lang['loan_schedule_before_release'] = 'The first installment cannot fall due before the loan was released (%s).';
 $lang['loan_schedule_repayments_exist'] = 'Schedule dates were left unchanged because this loan already has repayments.';

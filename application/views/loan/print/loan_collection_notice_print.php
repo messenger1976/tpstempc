@@ -123,7 +123,7 @@
                 <div class="info-row"><strong><?php echo lang('loan_installment_amount'); ?>:</strong> <?php echo number_format((float) $loaninfo->installment_amount, 2); ?></div>
                 <div class="info-row"><strong><?php echo lang('loanproduct_interest'); ?>:</strong>
                     <?php echo (isset($loaninfo->rate) && $loaninfo->rate !== '' && $loaninfo->rate !== null) ? htmlspecialchars($loaninfo->rate) . '%' : '—'; ?>
-                    <?php if ($interval_label !== ''): ?> / <?php echo (int) $loaninfo->number_istallment . ' ' . htmlspecialchars($interval_label); ?><?php endif; ?>
+                    <?php if ($interval_label !== ''): ?> / <?php echo ((float) $loaninfo->number_istallment + 0) . ' ' . htmlspecialchars($interval_label); ?><?php endif; ?>
                 </div>
                 <div class="info-row"><strong><?php echo lang('loanproduct_penalt_percentage'); ?>:</strong>
                     <?php echo ($product && $product->penalt_percentage !== '' && $product->penalt_percentage !== null) ? htmlspecialchars($product->penalt_percentage) . '%' : '—'; ?>

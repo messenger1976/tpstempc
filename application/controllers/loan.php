@@ -201,7 +201,7 @@ class Loan extends CI_Controller {
 
 
 
-            $quoted = $this->loanbase->quote_contract($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval, $lid_input);
+            $quoted = $this->loanbase->quote_contract($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval, $lid_input, $product_id, $product->name);
             if (empty($quoted['ok'])) {
                 $this->data['warning'] = $this->_loan_quote_warning($quoted);
             } else if ($product->maxmum_time >= $installment) {
@@ -524,7 +524,9 @@ class Loan extends CI_Controller {
                 isset($row->number_istallment) ? $row->number_istallment : 0,
                 isset($row->basic_amount) ? $row->basic_amount : 0,
                 $rules['interest_method'],
-                $rules['interval']
+                $rules['interval'],
+                isset($row->product_type) ? $row->product_type : null,
+                $product ? $product->name : null
             ) ? 1 : 0;
         }
         return $rows;
@@ -535,7 +537,8 @@ class Loan extends CI_Controller {
         if (!$loaninfo) {
             return $out;
         }
-        $rules = $this->_loan_product_schedule_rules($loaninfo);
+        $product = !empty($loaninfo->product_type) ? $this->setting_model->loanproduct($loaninfo->product_type)->row() : null;
+        $rules = $this->_schedule_rules_for_product($product);
         $amortises = $this->loanbase->stored_contract_amortises(
             $loaninfo->installment_amount,
             $loaninfo->rate,
@@ -543,7 +546,9 @@ class Loan extends CI_Controller {
             $loaninfo->basic_amount,
             $rules['interest_method'],
             $rules['interval'],
-            $loaninfo->LID
+            $loaninfo->LID,
+            $loaninfo->product_type,
+            $product ? $product->name : null
         );
         $out['can_edit'] = $this->loanbase->terms_can_be_edited(
             $loaninfo->disburse,
@@ -565,6 +570,10 @@ class Loan extends CI_Controller {
         }
         if ($reason === 'no_interval') {
             return lang('loan_terms_no_interval');
+        }
+        if ($reason === 'decimal_not_allowed') {
+            $msg = lang('loan_terms_decimal_not_allowed');
+            return $msg ? $msg : 'Decimal installment terms are only allowed for Bonus Loan.';
         }
         if ($reason === 'overrun' && !empty($quoted['overrun'])) {
             return sprintf(
@@ -628,7 +637,8 @@ class Loan extends CI_Controller {
 
 
 
-            $stored_rules = $this->_loan_product_schedule_rules($info);
+            $stored_product = !empty($info->product_type) ? $this->setting_model->loanproduct($info->product_type)->row() : null;
+            $stored_rules = $this->_schedule_rules_for_product($stored_product);
             // Posted installment_amount is never read. The schedule is rebuilt
             // from the principal, term, rate and product, then refused unless
             // schedule_overrun() accepts it — the same guard Cash Disbursement uses.
@@ -643,6 +653,8 @@ class Loan extends CI_Controller {
                     'principal' => $info->basic_amount,
                     'interest_method' => $stored_rules['interest_method'],
                     'interval' => $stored_rules['interval'],
+                    'product_type' => $info->product_type,
+                    'product_name' => $stored_product ? $stored_product->name : null,
                 ),
                 $this->_loan_schedule_row_count($LID),
                 array(
@@ -651,6 +663,8 @@ class Loan extends CI_Controller {
                     'term' => $installment,
                     'interest_method' => $product->interest_method,
                     'interval' => $product->interval,
+                    'product_type' => $product_id,
+                    'product_name' => $product->name,
                 )
             );
 
@@ -2470,9 +2484,9 @@ $pin = current_user()->PIN;
                 return;
             }
             // First installment falls due one period after the disbursement
-            // (1 month monthly / 7 days weekly), matching Beginning Balance activation.
-            $first_due = date('Y-m-d', strtotime($array_data['disbursedate'] . (((int) $product->interval === 2) ? ' +7 days' : ' +1 month')));
-            $schedule = $this->loanbase->create_repayment_schedule($infodata->installment_amount, $infodata->rate, $infodata->number_istallment, $first_due, $infodata->basic_amount, $LID, $product->interest_method, $product->interval);
+            // (or May 15 for fractional Bonus Loans).
+            $first_due = $this->loanbase->first_due_date($array_data['disbursedate'], $product->interval, $infodata->number_istallment, $infodata->product_type, $product->name);
+            $schedule = $this->loanbase->create_repayment_schedule($infodata->installment_amount, $infodata->rate, $infodata->number_istallment, $first_due, $infodata->basic_amount, $LID, $product->interest_method, $product->interval, $infodata->product_type, $product->name);
             $overrun = $this->loanbase->schedule_overrun($schedule, $infodata->basic_amount);
             if (!$overrun['ok']) {
                 $this->session->set_flashdata('warning', sprintf(
@@ -3628,9 +3642,15 @@ $pin = current_user()->PIN;
         // which would create a schedule that is already overdue the moment it is generated.
         $first_due_default = $this->loan_model->loan_first_due_date($LID, $loaninfo->PIN);
         $release_date = $this->loan_model->loan_release_date($LID, $loaninfo->PIN);
-        $data['schedule_start_default'] = !empty($first_due_default)
-            ? $first_due_default
-            : (!empty($release_date) ? $release_date : $loaninfo->applicationdate);
+        if (!empty($first_due_default)) {
+            $data['schedule_start_default'] = $first_due_default;
+        } else {
+            $fallback_ref = !empty($release_date) ? $release_date : $loaninfo->applicationdate;
+            $popup_product = !empty($loaninfo->product_type) ? $this->setting_model->loanproduct($loaninfo->product_type)->row() : null;
+            $data['schedule_start_default'] = $this->loanbase->is_fractional_bonus_term($loaninfo->number_istallment, $loaninfo->product_type, $popup_product ? $popup_product->name : null)
+                ? $this->loanbase->first_due_date($fallback_ref, $loaninfo->interval, $loaninfo->number_istallment, $loaninfo->product_type, $popup_product ? $popup_product->name : null)
+                : $fallback_ref;
+        }
         $this->load->view('loan/loan_repayment_schedule_popup', $data);
     }
 
@@ -3674,15 +3694,21 @@ $pin = current_user()->PIN;
             return;
         }
 
+        $product = $this->setting_model->loanproduct($loaninfo->product_type)->row();
+        $product_name = $product ? $product->name : null;
         $startdate = format_date(trim((string) $this->input->post('startdate')));
         $release_date = $this->loan_model->loan_release_date($LID, $pin);
         $first_due_default = $this->loan_model->loan_first_due_date($LID, $pin);
         if ($startdate === '') {
-            // Default to one period after the release (the coop's rule), never to the
-            // application date - that is what makes fresh releases look overdue.
-            $startdate = !empty($first_due_default)
-                ? $first_due_default
-                : (!empty($release_date) ? $release_date : $loaninfo->applicationdate);
+            // Default to one period after the release (or May 15 for fractional Bonus Loans).
+            if (!empty($first_due_default)) {
+                $startdate = $first_due_default;
+            } else {
+                $fallback_ref = !empty($release_date) ? $release_date : $loaninfo->applicationdate;
+                $startdate = $this->loanbase->is_fractional_bonus_term($loaninfo->number_istallment, $loaninfo->product_type, $product_name)
+                    ? $this->loanbase->first_due_date($fallback_ref, $loaninfo->interval, $loaninfo->number_istallment, $loaninfo->product_type, $product_name)
+                    : $fallback_ref;
+            }
         }
         if (!preg_match('/^[0-9]{4}-[0-9]{1,2}-[0-9]{1,2}$/', $startdate) || strtotime($startdate) === FALSE) {
             $this->session->set_flashdata('warning', lang('loan_schedule_invalid_date'));
@@ -3699,13 +3725,14 @@ $pin = current_user()->PIN;
             return;
         }
 
-        if ((int) $loaninfo->number_istallment < 1 || (float) $loaninfo->installment_amount <= 0) {
+        $term_val = (float) $loaninfo->number_istallment;
+        $is_frac_bonus = $this->loanbase->is_fractional_bonus_term($term_val, $loaninfo->product_type, $product_name);
+        if ((!$is_frac_bonus && $term_val < 1) || $term_val <= 0 || (float) $loaninfo->installment_amount <= 0) {
             $this->session->set_flashdata('warning', lang('loan_schedule_incomplete_terms'));
             redirect($redirect);
             return;
         }
 
-        $product = $this->setting_model->loanproduct($loaninfo->product_type)->row();
         $interest_method = ($product && ((int) $product->interest_method === 1 || (int) $product->interest_method === 2)) ? (int) $product->interest_method : 1;
         $interval = ($product && !empty($product->interval)) ? (int) $product->interval : (int) $loaninfo->interval;
         if ($interval !== 1 && $interval !== 2) {
@@ -3714,7 +3741,8 @@ $pin = current_user()->PIN;
 
         $schedule = $this->loanbase->create_repayment_schedule(
             $loaninfo->installment_amount, $loaninfo->rate, $loaninfo->number_istallment,
-            $startdate, $loaninfo->basic_amount, $LID, $interest_method, $interval
+            $startdate, $loaninfo->basic_amount, $LID, $interest_method, $interval,
+            $loaninfo->product_type, $product_name
         );
         if (empty($schedule)) {
             $this->session->set_flashdata('warning', lang('loan_schedule_generate_failed'));

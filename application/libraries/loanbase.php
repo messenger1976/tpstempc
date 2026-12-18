@@ -13,9 +13,53 @@
  */
 class Loanbase {
 
-    //put your code here
+    const BONUS_LOAN_PRODUCT_ID = 14;
 
-    function get_installment($rate, $pricipal, $installment, $interest_method = 1, $interval = 1) {
+    /**
+     * Only the Bonus Loan product accepts decimal installment terms (e.g. 0.07).
+     */
+    function allows_decimal_term($product_type = null, $product_name = null) {
+        if ($product_type !== null && (int) $product_type === self::BONUS_LOAN_PRODUCT_ID) {
+            return true;
+        }
+        if ($product_name !== null && strcasecmp(trim((string) $product_name), 'Bonus Loan') === 0) {
+            return true;
+        }
+        return false;
+    }
+
+    /**
+     * A Bonus Loan with a fractional term below 1 (0 < term < 1) has its
+     * interest deducted at release and is repaid in a single principal payment.
+     */
+    function is_fractional_bonus_term($term, $product_type = null, $product_name = null) {
+        $t = (float) $term;
+        return $t > 0 && $t < 1 && $this->allows_decimal_term($product_type, $product_name);
+    }
+
+    /**
+     * First installment due date from a reference (release/application) date.
+     * Fractional Bonus Loans fall due on May 15 (same year if on/before May 15,
+     * next year if after May 15). All other loans fall due one period later.
+     */
+    function first_due_date($reference_date, $interval = 1, $term = 1, $product_type = null, $product_name = null) {
+        $ts = strtotime((string) $reference_date);
+        if ($ts === false) {
+            return '';
+        }
+        $ref_ymd = date('Y-m-d', $ts);
+        if ($this->is_fractional_bonus_term($term, $product_type, $product_name)) {
+            $year = (int) date('Y', $ts);
+            $may15 = sprintf('%04d-05-15', $year);
+            return ($ref_ymd <= $may15) ? $may15 : sprintf('%04d-05-15', $year + 1);
+        }
+        return date('Y-m-d', strtotime($ref_ymd . (((int) $interval === 2) ? ' +7 days' : ' +1 month')));
+    }
+
+    function get_installment($rate, $pricipal, $installment, $interest_method = 1, $interval = 1, $product_type = null, $product_name = null) {
+        if ($this->is_fractional_bonus_term($installment, $product_type, $product_name)) {
+            return round((float) $pricipal, 2);
+        }
 
         $amount = 0;
         $rate_required = 0;
@@ -43,7 +87,10 @@ class Loanbase {
 
     //
 
-    function totalInterest($rate, $initialprinciple, $installment, $repay_amount, $interest_method = 1, $interval = 1) {
+    function totalInterest($rate, $initialprinciple, $installment, $repay_amount, $interest_method = 1, $interval = 1, $product_type = null, $product_name = null) {
+        if ($this->is_fractional_bonus_term($installment, $product_type, $product_name)) {
+            return 0.0;
+        }
         $rate_required = 0;
         if ($interval == 1) {
             //monthly
@@ -70,9 +117,26 @@ class Loanbase {
         return round($interest, 2);
     }
 
-    function create_repayment_schedule($repayamount, $rate, $installment, $startdate, $initialprinciple, $LID, $interest_method = 1, $interval = 1) {
+    function create_repayment_schedule($repayamount, $rate, $installment, $startdate, $initialprinciple, $LID, $interest_method = 1, $interval = 1, $product_type = null, $product_name = null) {
         $rate_required = 0;
         $schedule = array();
+        if ($this->is_fractional_bonus_term($installment, $product_type, $product_name)) {
+            $repay = round((float) $repayamount, 2);
+            $principal_init = round((float) $initialprinciple, 2);
+            $balance = $principal_init - $repay;
+            $schedule[] = array(
+                'repaydate' => $startdate,
+                'month' => date('Ym', strtotime($startdate)),
+                'LID' => $LID,
+                'PIN' => (function_exists('current_user') && current_user()) ? current_user()->PIN : '',
+                'installment_number' => 1,
+                'repayamount' => $repay,
+                'interest' => 0.00,
+                'principle' => $repay,
+                'balance' => ($balance > 0 ? round($balance, 2) : 0),
+            );
+            return $schedule;
+        }
         $increase_day = '';
         if ($interval == 1) {
             $rate_required = (($rate / 12) / 100);
@@ -220,10 +284,13 @@ class Loanbase {
      *
      * @return array{ok:bool,reason:string,principal:float,installment_amount:float,total_interest_amount:float,total_loan:float,overrun:array}
      */
-    function quote_contract($rate, $principal, $installment, $interest_method = 1, $interval = 1, $LID = 'QUOTE') {
+    function quote_contract($rate, $principal, $installment, $interest_method = 1, $interval = 1, $LID = 'QUOTE', $product_type = null, $product_name = null) {
         $principal = round((float) $principal, 2);
         $rate = (float) $rate;
         $term = $installment;
+        $term_f = (float) $term;
+        $allows_decimal = $this->allows_decimal_term($product_type, $product_name);
+        $has_fraction = abs($term_f - round($term_f)) > 0.0001;
         $empty = array(
             'ok' => false,
             'reason' => 'incomplete',
@@ -233,7 +300,11 @@ class Loanbase {
             'total_loan' => $principal,
             'overrun' => array(),
         );
-        if ($principal <= 0 || (float) $term < 1) {
+        if ($principal <= 0 || $term_f <= 0) {
+            return $empty;
+        }
+        if (!$allows_decimal && ($term_f < 1 || $has_fraction)) {
+            $empty['reason'] = $has_fraction ? 'decimal_not_allowed' : 'incomplete';
             return $empty;
         }
 
@@ -251,12 +322,12 @@ class Loanbase {
             return $empty;
         }
 
-        $installment_amount = $this->get_installment($rate, $principal, $term, $method, $every);
+        $installment_amount = $this->get_installment($rate, $principal, $term, $method, $every, $product_type, $product_name);
         if (!is_finite($installment_amount) || $installment_amount <= 0) {
             $empty['reason'] = 'incomplete';
             return $empty;
         }
-        $interest = $this->totalInterest($rate, $principal, $term, $installment_amount, $method, $every);
+        $interest = $this->totalInterest($rate, $principal, $term, $installment_amount, $method, $every, $product_type, $product_name);
         if (!is_finite($interest)) {
             $empty['reason'] = 'incomplete';
             $empty['installment_amount'] = $installment_amount;
@@ -264,7 +335,7 @@ class Loanbase {
         }
 
         $schedule = $this->create_repayment_schedule(
-            $installment_amount, $rate, $term, date('Y-m-d'), $principal, $LID, $method, $every
+            $installment_amount, $rate, $term, date('Y-m-d'), $principal, $LID, $method, $every, $product_type, $product_name
         );
         if (!is_array($schedule) || count($schedule) < 1) {
             $empty['reason'] = 'incomplete';
@@ -298,8 +369,14 @@ class Loanbase {
      * Would the installment already stored on the contract survive the same
      * schedule_overrun() guard Cash Disbursement uses at posting time?
      */
-    function stored_contract_amortises($installment_amount, $rate, $term, $principal, $interest_method, $interval, $LID = 'CHK') {
-        if ((float) $principal <= 0 || (float) $term < 1 || (float) $installment_amount <= 0) {
+    function stored_contract_amortises($installment_amount, $rate, $term, $principal, $interest_method, $interval, $LID = 'CHK', $product_type = null, $product_name = null) {
+        $term_f = (float) $term;
+        $allows_decimal = $this->allows_decimal_term($product_type, $product_name);
+        $has_fraction = abs($term_f - round($term_f)) > 0.0001;
+        if ((float) $principal <= 0 || $term_f <= 0 || (float) $installment_amount <= 0) {
+            return false;
+        }
+        if (!$allows_decimal && ($term_f < 1 || $has_fraction)) {
             return false;
         }
         $rules = $this->gl_schedule_params($interest_method, $interval);
@@ -314,7 +391,9 @@ class Loanbase {
             $principal,
             $LID,
             $rules['interest_method'],
-            $rules['interval']
+            $rules['interval'],
+            $product_type,
+            $product_name
         );
         if (!is_array($schedule) || count($schedule) < 1) {
             return false;
@@ -352,11 +431,11 @@ class Loanbase {
      * already have a schedule, and evaluated loans whose installment amortises
      * stay hidden.
      */
-    function loan_list_shows_edit($disburse, $edit_flag, $schedule_rows, $installment_amount, $rate, $term, $principal, $interest_method, $interval) {
+    function loan_list_shows_edit($disburse, $edit_flag, $schedule_rows, $installment_amount, $rate, $term, $principal, $interest_method, $interval, $product_type = null, $product_name = null) {
         $amortises = true;
         if ((int) $disburse !== 1 && (int) $schedule_rows <= 0 && (int) $edit_flag !== 0) {
             $amortises = $this->stored_contract_amortises(
-                $installment_amount, $rate, $term, $principal, $interest_method, $interval
+                $installment_amount, $rate, $term, $principal, $interest_method, $interval, 'CHK', $product_type, $product_name
             );
         }
         return $this->terms_can_be_edited($disburse, $edit_flag, $schedule_rows, $amortises);
@@ -383,7 +462,9 @@ class Loanbase {
             isset($stored['principal']) ? $stored['principal'] : 0,
             isset($stored['interest_method']) ? $stored['interest_method'] : 1,
             isset($stored['interval']) ? $stored['interval'] : 1,
-            $lid
+            $lid,
+            isset($stored['product_type']) ? $stored['product_type'] : null,
+            isset($stored['product_name']) ? $stored['product_name'] : null
         );
         if (!$this->terms_can_be_edited(
             isset($stored['disburse']) ? $stored['disburse'] : 0,
@@ -404,7 +485,9 @@ class Loanbase {
             isset($proposed['term']) ? $proposed['term'] : 0,
             isset($proposed['interest_method']) ? $proposed['interest_method'] : 1,
             isset($proposed['interval']) ? $proposed['interval'] : 1,
-            $lid
+            $lid,
+            isset($proposed['product_type']) ? $proposed['product_type'] : null,
+            isset($proposed['product_name']) ? $proposed['product_name'] : null
         );
         $quote['amortises'] = $amortises;
         return $quote;

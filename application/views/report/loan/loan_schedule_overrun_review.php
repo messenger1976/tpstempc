@@ -105,7 +105,7 @@ $money = function ($value) {
                                 $loan = $entry['loan'];
                                 $member_name = trim((string) $loan->firstname . ' ' . (string) $loan->middlename . ' ' . (string) $loan->lastname);
                                 $terms = rtrim(rtrim(number_format((float) $loan->rate, 3, '.', ','), '0'), '.') . '%';
-                                $terms .= ' / ' . (int) $loan->number_istallment . ' inst.';
+                                $terms .= ' / ' . ((float) $loan->number_istallment + 0) . ' inst.';
                             ?>
                             <tr>
                                 <td><a href="<?php echo site_url(current_lang() . '/loan/view_indetail/' . encode_id($loan->LID)); ?>" target="_blank"><?php echo htmlspecialchars($loan->LID); ?></a></td>

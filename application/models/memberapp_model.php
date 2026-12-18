@@ -340,7 +340,7 @@ class Memberapp_model extends CI_Model {
                 'total_loan' => round((float) $row->total_loan, 2),
                 'total_interest' => round((float) $row->total_interest_amount, 2),
                 'rate' => (float) $row->rate,
-                'term' => (int) $row->number_istallment,
+                'term' => (float) $row->number_istallment,
                 'interval' => (string) ($row->interval_name ? $row->interval_name : 'Monthly'),
                 'installment' => round((float) $row->installment_amount, 2),
                 'disbursed' => $disbursed,

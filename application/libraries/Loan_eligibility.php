@@ -71,7 +71,7 @@ class Loan_eligibility {
             return $out;
         }
 
-        $quoted = $this->CI->loanbase->quote_contract($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval);
+        $quoted = $this->CI->loanbase->quote_contract($product->interest_rate, $amount, $installment, $product->interest_method, $product->interval, 'QUOTE', isset($product->id) ? $product->id : null, isset($product->name) ? $product->name : null);
         if (empty($quoted['ok'])) {
             if (isset($quoted['reason']) && $quoted['reason'] === 'overrun' && !empty($quoted['overrun'])) {
                 $out['message'] = sprintf(
@@ -83,6 +83,9 @@ class Loan_eligibility {
                 $out['message'] = lang('loan_terms_zero_rate');
             } else if (isset($quoted['reason']) && $quoted['reason'] === 'no_interval') {
                 $out['message'] = lang('loan_terms_no_interval');
+            } else if (isset($quoted['reason']) && $quoted['reason'] === 'decimal_not_allowed') {
+                $msg = lang('loan_terms_decimal_not_allowed');
+                $out['message'] = $msg ? $msg : 'Decimal installment terms are only allowed for Bonus Loan.';
             } else {
                 $out['message'] = lang('loan_terms_incomplete');
             }

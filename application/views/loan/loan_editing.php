@@ -412,7 +412,7 @@ $mid_js = $basicinfo ? $basicinfo->member_id : '';
                     <div class="form-group">
                         <label class="col-lg-4 control-label"><?php echo lang('loan_installment'); ?> : <span class="required">*</span></label>
                         <div class="col-lg-7">
-                            <input type="text" name="installment" value="<?php echo htmlspecialchars($loaninfo->number_istallment, ENT_QUOTES, 'UTF-8'); ?>" class="form-control amountformat"/>
+                            <input type="text" name="installment" value="<?php echo htmlspecialchars((string)((float)$loaninfo->number_istallment + 0), ENT_QUOTES, 'UTF-8'); ?>" class="form-control amountformat"/>
                             <?php echo form_error('installment'); ?>
                         </div>
                     </div>

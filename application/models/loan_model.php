@@ -2593,7 +2593,7 @@ class Loan_Model extends CI_Model {
         $product_name = $product ? $product->name : null;
 
         // The first installment falls due one period AFTER the release (1 month monthly /
-        // 7 days weekly), or May 15 for fractional Bonus Loans.
+        // 7 days weekly), or the next May 15 / Nov 15 bonus date for Bonus Loans.
         $first_due = $this->loanbase->first_due_date(
             $pay_date,
             $loaninfo->interval,

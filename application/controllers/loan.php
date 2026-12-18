@@ -2484,7 +2484,7 @@ $pin = current_user()->PIN;
                 return;
             }
             // First installment falls due one period after the disbursement
-            // (or May 15 for fractional Bonus Loans).
+            // (or the next May 15 / Nov 15 bonus date for Bonus Loans).
             $first_due = $this->loanbase->first_due_date($array_data['disbursedate'], $product->interval, $infodata->number_istallment, $infodata->product_type, $product->name);
             $schedule = $this->loanbase->create_repayment_schedule($infodata->installment_amount, $infodata->rate, $infodata->number_istallment, $first_due, $infodata->basic_amount, $LID, $product->interest_method, $product->interval, $infodata->product_type, $product->name);
             $overrun = $this->loanbase->schedule_overrun($schedule, $infodata->basic_amount);
@@ -3647,7 +3647,7 @@ $pin = current_user()->PIN;
         } else {
             $fallback_ref = !empty($release_date) ? $release_date : $loaninfo->applicationdate;
             $popup_product = !empty($loaninfo->product_type) ? $this->setting_model->loanproduct($loaninfo->product_type)->row() : null;
-            $data['schedule_start_default'] = $this->loanbase->is_fractional_bonus_term($loaninfo->number_istallment, $loaninfo->product_type, $popup_product ? $popup_product->name : null)
+            $data['schedule_start_default'] = $this->loanbase->is_single_payment_bonus($loaninfo->number_istallment, $loaninfo->product_type, $popup_product ? $popup_product->name : null)
                 ? $this->loanbase->first_due_date($fallback_ref, $loaninfo->interval, $loaninfo->number_istallment, $loaninfo->product_type, $popup_product ? $popup_product->name : null)
                 : $fallback_ref;
         }
@@ -3700,12 +3700,12 @@ $pin = current_user()->PIN;
         $release_date = $this->loan_model->loan_release_date($LID, $pin);
         $first_due_default = $this->loan_model->loan_first_due_date($LID, $pin);
         if ($startdate === '') {
-            // Default to one period after the release (or May 15 for fractional Bonus Loans).
+            // Default to one period after the release (or the next May 15 / Nov 15 bonus date for Bonus Loans).
             if (!empty($first_due_default)) {
                 $startdate = $first_due_default;
             } else {
                 $fallback_ref = !empty($release_date) ? $release_date : $loaninfo->applicationdate;
-                $startdate = $this->loanbase->is_fractional_bonus_term($loaninfo->number_istallment, $loaninfo->product_type, $product_name)
+                $startdate = $this->loanbase->is_single_payment_bonus($loaninfo->number_istallment, $loaninfo->product_type, $product_name)
                     ? $this->loanbase->first_due_date($fallback_ref, $loaninfo->interval, $loaninfo->number_istallment, $loaninfo->product_type, $product_name)
                     : $fallback_ref;
             }
@@ -3726,8 +3726,8 @@ $pin = current_user()->PIN;
         }
 
         $term_val = (float) $loaninfo->number_istallment;
-        $is_frac_bonus = $this->loanbase->is_fractional_bonus_term($term_val, $loaninfo->product_type, $product_name);
-        if ((!$is_frac_bonus && $term_val < 1) || $term_val <= 0 || (float) $loaninfo->installment_amount <= 0) {
+        $is_single_bonus = $this->loanbase->is_single_payment_bonus($term_val, $loaninfo->product_type, $product_name);
+        if ((!$is_single_bonus && $term_val < 1) || $term_val <= 0 || (float) $loaninfo->installment_amount <= 0) {
             $this->session->set_flashdata('warning', lang('loan_schedule_incomplete_terms'));
             redirect($redirect);
             return;

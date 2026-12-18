@@ -29,18 +29,39 @@ class Loanbase {
     }
 
     /**
-     * A Bonus Loan with a fractional term below 1 (0 < term < 1) has its
-     * interest deducted at release and is repaid in a single principal payment.
+     * Every Bonus Loan (decimal or whole-number term) has its interest deducted
+     * at release and is repaid in a single principal payment on the next bonus
+     * date (May 15 or Nov 15). The term is stored as entered but no longer
+     * drives the installment or the contract interest.
+     */
+    function is_single_payment_bonus($term, $product_type = null, $product_name = null) {
+        return (float) $term > 0 && $this->allows_decimal_term($product_type, $product_name);
+    }
+
+    /**
+     * Earlier name, kept for callers written when only fractional terms
+     * (0 < term < 1) were single-payment. Now true for every Bonus Loan.
      */
     function is_fractional_bonus_term($term, $product_type = null, $product_name = null) {
-        $t = (float) $term;
-        return $t > 0 && $t < 1 && $this->allows_decimal_term($product_type, $product_name);
+        return $this->is_single_payment_bonus($term, $product_type, $product_name);
+    }
+
+    /**
+     * Interest deducted when a Bonus Loan is released:
+     * principal x monthly rate (rate / 12 / 100) x term, rounded to 2 decimals.
+     * e.g. 18,000 x 2% x 5.87 = 2,113.20. Informational only: the interest line
+     * on the release worksheet / Cash Disbursement is entered by the user.
+     */
+    function bonus_release_interest($principal, $term, $rate = 24) {
+        return round((float) $principal * (((float) $rate / 12) / 100) * (float) $term, 2);
     }
 
     /**
      * First installment due date from a reference (release/application) date.
-     * Fractional Bonus Loans fall due on May 15 (same year if on/before May 15,
-     * next year if after May 15). All other loans fall due one period later.
+     * Bonus Loans fall due on the next bonus date: May 15 of the same year if
+     * on/before May 15, Nov 15 of the same year if after May 15 and on/before
+     * Nov 15, otherwise May 15 of the next year. All other loans fall due one
+     * period later.
      */
     function first_due_date($reference_date, $interval = 1, $term = 1, $product_type = null, $product_name = null) {
         $ts = strtotime((string) $reference_date);
@@ -48,16 +69,22 @@ class Loanbase {
             return '';
         }
         $ref_ymd = date('Y-m-d', $ts);
-        if ($this->is_fractional_bonus_term($term, $product_type, $product_name)) {
+        if ($this->is_single_payment_bonus($term, $product_type, $product_name)) {
             $year = (int) date('Y', $ts);
-            $may15 = sprintf('%04d-05-15', $year);
-            return ($ref_ymd <= $may15) ? $may15 : sprintf('%04d-05-15', $year + 1);
+            $md = date('m-d', $ts);
+            if ($md <= '05-15') {
+                return sprintf('%04d-05-15', $year);
+            }
+            if ($md <= '11-15') {
+                return sprintf('%04d-11-15', $year);
+            }
+            return sprintf('%04d-05-15', $year + 1);
         }
         return date('Y-m-d', strtotime($ref_ymd . (((int) $interval === 2) ? ' +7 days' : ' +1 month')));
     }
 
     function get_installment($rate, $pricipal, $installment, $interest_method = 1, $interval = 1, $product_type = null, $product_name = null) {
-        if ($this->is_fractional_bonus_term($installment, $product_type, $product_name)) {
+        if ($this->is_single_payment_bonus($installment, $product_type, $product_name)) {
             return round((float) $pricipal, 2);
         }
 
@@ -88,7 +115,7 @@ class Loanbase {
     //
 
     function totalInterest($rate, $initialprinciple, $installment, $repay_amount, $interest_method = 1, $interval = 1, $product_type = null, $product_name = null) {
-        if ($this->is_fractional_bonus_term($installment, $product_type, $product_name)) {
+        if ($this->is_single_payment_bonus($installment, $product_type, $product_name)) {
             return 0.0;
         }
         $rate_required = 0;
@@ -120,20 +147,22 @@ class Loanbase {
     function create_repayment_schedule($repayamount, $rate, $installment, $startdate, $initialprinciple, $LID, $interest_method = 1, $interval = 1, $product_type = null, $product_name = null) {
         $rate_required = 0;
         $schedule = array();
-        if ($this->is_fractional_bonus_term($installment, $product_type, $product_name)) {
-            $repay = round((float) $repayamount, 2);
+        if ($this->is_single_payment_bonus($installment, $product_type, $product_name)) {
+            // One payment of the full principal, no interest (deducted at release).
+            // The principal is used rather than the stored installment so a Bonus
+            // Loan saved before this rule (monthly installment incl. interest)
+            // still gets a single principal row when its schedule is built.
             $principal_init = round((float) $initialprinciple, 2);
-            $balance = $principal_init - $repay;
             $schedule[] = array(
                 'repaydate' => $startdate,
                 'month' => date('Ym', strtotime($startdate)),
                 'LID' => $LID,
                 'PIN' => (function_exists('current_user') && current_user()) ? current_user()->PIN : '',
                 'installment_number' => 1,
-                'repayamount' => $repay,
+                'repayamount' => $principal_init,
                 'interest' => 0.00,
-                'principle' => $repay,
-                'balance' => ($balance > 0 ? round($balance, 2) : 0),
+                'principle' => $principal_init,
+                'balance' => 0,
             );
             return $schedule;
         }
@@ -377,6 +406,14 @@ class Loanbase {
             return false;
         }
         if (!$allows_decimal && ($term_f < 1 || $has_fraction)) {
+            return false;
+        }
+        // A Bonus Loan contract must carry the principal-only installment. Older
+        // whole-number Bonus Loans still hold a monthly installment that includes
+        // interest; their single-payment schedule row is the principal, so check
+        // the stored installment itself or Loan Edit would stay hidden.
+        if ($this->is_single_payment_bonus($term, $product_type, $product_name)
+                && abs(round((float) $installment_amount, 2) - round((float) $principal, 2)) > 0.009) {
             return false;
         }
         $rules = $this->gl_schedule_params($interest_method, $interval);

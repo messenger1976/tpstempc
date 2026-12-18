@@ -92,8 +92,8 @@ class Api extends Memberapp_controller {
             $this->memberapp_guard->json(array('ok' => false, 'message' => 'The longest term for this product is ' . (int) $product->maxmum_time . '.'));
         }
         $this->load->library('loanbase');
-        $installment = $this->loanbase->get_installment($product->interest_rate, $amount, $term, $product->interest_method, $product->interval);
-        $interest = $this->loanbase->totalInterest($product->interest_rate, $amount, $term, $installment, $product->interest_method, $product->interval);
+        $installment = $this->loanbase->get_installment($product->interest_rate, $amount, $term, $product->interest_method, $product->interval, $product->id, $product->name);
+        $interest = $this->loanbase->totalInterest($product->interest_rate, $amount, $term, $installment, $product->interest_method, $product->interval, $product->id, $product->name);
         $this->memberapp_guard->json(array(
             'ok' => true,
             'installment' => round((float) $installment, 2),
